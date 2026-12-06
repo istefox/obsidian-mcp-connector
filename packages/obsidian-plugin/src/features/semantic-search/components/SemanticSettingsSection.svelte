@@ -137,6 +137,10 @@
     await persist({ ...settings, unloadModelWhenIdle: value });
   }
 
+  async function onFullSpeedChange(value: boolean) {
+    await persist({ ...settings, fullSpeedWhileRebuilding: value });
+  }
+
   async function onRebuildNow() {
     const state = plugin.semanticSearchState;
     if (!state || !pendingProvider) return;
@@ -362,6 +366,22 @@
       <span class="hint"
         >frees ~150 MB of RAM after inactivity, next search reloads the model
         (~1s); takes effect at the next plugin reload</span
+      >
+    </label>
+
+    <label class="checkbox">
+      <input
+        type="checkbox"
+        checked={settings.fullSpeedWhileRebuilding}
+        on:change={(e) =>
+          onFullSpeedChange((e.target as HTMLInputElement).checked)}
+        disabled={saving}
+      />
+      Full speed while rebuilding in the background
+      <span class="hint"
+        >keeps a hidden or covered window off the slow cores during an index
+        rebuild (desktop only); applies to the next rebuild, and throttling
+        returns the next time the window is hidden after it ends</span
       >
     </label>
   {/if}

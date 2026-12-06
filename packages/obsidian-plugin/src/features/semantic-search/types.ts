@@ -70,12 +70,17 @@ export interface EmbeddingProvider {
  * `unloadModelWhenIdle` is the additional power saver. When true,
  * the embedder unloads the MiniLM pipeline 60s after the last call;
  * next call re-loads (cold ~1s).
+ *
+ * `fullSpeedWhileRebuilding` (opt-in) switches off Chromium background
+ * throttling while an index rebuild runs, so a hidden or covered window
+ * is not moved to the efficiency cores. Restored when the rebuild ends.
  */
 export const semanticSearchSettingsSchema = type({
   provider:
     '"native"|"smart-connections"|"auto"|"embedding-gemma"|"multilingual-e5-base"',
   indexingMode: '"live"|"low-power"',
   unloadModelWhenIdle: "boolean",
+  "fullSpeedWhileRebuilding?": "boolean",
 });
 
 export type SemanticSearchSettings = typeof semanticSearchSettingsSchema.infer;
@@ -86,6 +91,8 @@ export const DEFAULT_SEMANTIC_SETTINGS: SemanticSearchSettings = {
   // Warm by default: typical usage is sporadic agent queries, where a
   // cold pipeline rebuild on every search costs more than the RAM.
   unloadModelWhenIdle: false,
+  // Off: a rebuild keeps Chromium's default background throttling.
+  fullSpeedWhileRebuilding: false,
 };
 
 /**

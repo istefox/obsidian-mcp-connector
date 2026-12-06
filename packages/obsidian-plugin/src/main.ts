@@ -355,6 +355,9 @@ export default class McpToolsPlugin extends Plugin {
     // First and synchronous: no queued transport or route operation runs
     // after this, and one still running tears down what it creates
     this.routeQueue.close();
+    // Also before any await: every stage below can hang or reject, and a
+    // rebuild that holds background throttling off must not outlive them.
+    this.semanticSearchState?.releaseBackgroundThrottle?.();
     const wiringSettled = this.semanticWiring.unload();
     // A `node --version` probe or an `npx` pre-warm still running would
     // call back into this instance when it exits.
