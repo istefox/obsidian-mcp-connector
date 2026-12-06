@@ -232,13 +232,49 @@ export function resolveRemoteConfig(
  * not ask for is worse than a few stale megabytes on disk.
  */
 export function remoteProviderKey(model: string, dimensions: number): string {
+  // The slug is for a human reading the embeddings folder; it is lossy
+  // (case folded, punctuation collapsed, cut at 40), so it cannot be the
+  // identity on its own: "org/model" and "org-model" would share a
+  // store, and so would two long ids that differ after the cut. The hash
+  // of the exact id is the identity, and the slug is decoration.
   const slug =
     model
       .toLowerCase()
       .replace(/[^a-z0-9._-]+/g, "-")
       .replace(/^[-.]+|[-.]+$/g, "")
-      .slice(0, 60) || "model";
-  return `remote-${slug}-${dimensions}`;
+      .slice(0, 40)
+      .replace(/[-.]+$/, "") || "model";
+  return `remote-${slug}-${fnv1a64Hex(model)}-${dimensions}`;
+}
+
+/**
+ * 64-bit FNV-1a of the string's UTF-8 bytes, as 16 hex digits. Not a
+ * security boundary — only distinct model ids must not share a store —
+ * so a small dependency-free hash is enough, and 64 bits puts an
+ * accidental collision far beyond the handful of models one vault sees.
+ */
+export function fnv1a64Hex(text: string): string {
+  // Four 16-bit limbs, least significant first, because the plugin
+  // targets ES2018 and has no BigInt. The prime 0x100000001b3 has two
+  // non-zero limbs (0x01b3 at limb 0, 0x0100 at limb 2), so each product
+  // stays far inside a double's exact-integer range.
+  const bytes = new TextEncoder().encode(text);
+  let h0 = 0x2325;
+  let h1 = 0x8422;
+  let h2 = 0x9ce4;
+  let h3 = 0xcbf2;
+  for (const byte of bytes) {
+    h0 ^= byte;
+    const r0 = h0 * 0x01b3;
+    const r1 = h1 * 0x01b3 + (r0 >>> 16);
+    const r2 = h2 * 0x01b3 + h0 * 0x0100 + Math.floor(r1 / 0x10000);
+    const r3 = h3 * 0x01b3 + h1 * 0x0100 + Math.floor(r2 / 0x10000);
+    h0 = r0 & 0xffff;
+    h1 = r1 & 0xffff;
+    h2 = r2 & 0xffff;
+    h3 = r3 & 0xffff;
+  }
+  return [h3, h2, h1, h0].map((l) => l.toString(16).padStart(4, "0")).join("");
 }
 
 function clampInt(v: number, lo: number, hi: number, fallback: number): number {

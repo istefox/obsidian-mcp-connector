@@ -11,6 +11,7 @@
     type SemanticSearchSettings,
   } from "../types";
   import {
+    isLoopbackUrl,
     listRemoteModels,
     probeRemoteDimensions,
   } from "../services/remoteEmbeddingProvider";
@@ -434,6 +435,18 @@
     <fieldset disabled={saving || testing}>
       <legend>Remote embedding server</legend>
 
+      <p class="hint block" role="note">
+        This provider sends the text of every note it indexes, and every
+        semantic search query, to the server below. Nothing else is sent.
+        {#if remote.baseUrl && !isLoopbackUrl(remote.baseUrl)}
+          <strong>
+            This address is not on this computer, so your notes leave it.
+          </strong>
+        {:else}
+          With a server on <code>localhost</code>, nothing leaves this computer.
+        {/if}
+      </p>
+
       <label class="field">
         <span class="field-label">Base URL</span>
         <input
@@ -483,6 +496,10 @@
             persistRemote({ apiKey: (e.target as HTMLInputElement).value })}
         />
       </label>
+      <p class="hint block">
+        Stored in plain text in this vault's <code>data.json</code>, which a
+        synced vault syncs to every device.
+      </p>
 
       <label class="field">
         <span class="field-label">Query instruction</span>

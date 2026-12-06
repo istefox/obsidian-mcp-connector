@@ -37,9 +37,17 @@
  * The HTTP call is injected (`HttpPost`) for the same reason the ONNX
  * pipeline and the vault adapter are: so the batching, retry, ordering
  * and normalization logic is testable without a live server.
+ *
+ * Network behaviour, stated once because it is the point of this file:
+ * every note chunk the indexer embeds and every search query is sent,
+ * as plain text, to the configured endpoint, with the API key (if any)
+ * as a bearer token. Nothing else is sent, and nothing is sent anywhere
+ * else. Whether that leaves the machine depends only on the URL the
+ * user typed.
  */
 
-import { requestUrl } from "obsidian";
+import http from "http";
+import https from "https";
 import { logger } from "$/shared/logger";
 import type { EmbeddingProvider, RemoteEmbeddingConfig } from "../types";
 
@@ -89,6 +97,25 @@ export function resolveEndpoint(
   return `${trimmed}/v1/${path}`;
 }
 
+/**
+ * Whether a configured endpoint resolves to this machine by its name
+ * alone: `localhost` (and `*.localhost`), 127.0.0.0/8 and `::1`. Used
+ * only to word the settings notice. A name that happens to resolve to
+ * loopback through DNS or a hosts file reads as remote, which errs
+ * toward the warning.
+ */
+export function isLoopbackUrl(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(resolveEndpoint(url, "embeddings")).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "[::1]" || host === "::1") return true;
+  return /^127(\.\d{1,3}){3}$/.test(host);
+}
+
 function authHeaders(apiKey: string): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -98,55 +125,133 @@ function authHeaders(apiKey: string): Record<string, string> {
   return headers;
 }
 
+/** Bodies beyond this are refused rather than buffered: an embeddings
+ * response for one bounded request is a few MB at most. */
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
 /**
- * `requestUrl` (not `fetch`) because the Obsidian renderer enforces CORS
- * on `fetch` and a local server will not be sending an
- * `Access-Control-Allow-Origin` for `app://obsidian.md`. `requestUrl`
- * goes through Electron's net stack and is not subject to that.
+ * One HTTP exchange over Node's `http`/`https`, which the desktop-only
+ * plugin already uses for the broker. Not `fetch`, which the renderer
+ * subjects to CORS that a local server will not answer for
+ * `app://obsidian.md`, and not Obsidian's `requestUrl`, which cannot be
+ * cancelled: a timeout raced against it only stops *waiting*, and the
+ * server goes on computing the abandoned request while the retry is
+ * already queued behind it — on one GPU, the second request then times
+ * out too.
  *
- * It has no timeout option, so every call is raced against one — a
- * server that accepts the connection and then stalls would otherwise
- * pin an indexer batch forever.
+ * Here a timeout destroys the socket, so the server sees the client go
+ * (llama.cpp's server, which LM Studio also builds on, cancels the task
+ * on disconnect), and the promise settles only on the request's
+ * `close`, after the socket is gone. A caller that awaits it and then
+ * retries can therefore never have two requests of its own in flight.
+ *
+ * Trade-off, documented in the README: Node's stack does not use the
+ * OS proxy settings or certificate store the way Electron's network
+ * stack does, which matters only for a remote HTTPS endpoint behind a
+ * proxy or signed by a private CA.
  */
-function withTimeout<T>(
-  work: Promise<T>,
-  timeoutMs: number,
-  label: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
-      timeoutMs,
+export function nodeHttpRequest(req: {
+  url: string;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+}): Promise<HttpResponse> {
+  return new Promise<HttpResponse>((resolve, reject) => {
+    let target: URL;
+    try {
+      target = new URL(req.url);
+    } catch {
+      reject(new Error(`not a valid URL: ${req.url}`));
+      return;
+    }
+    const lib =
+      target.protocol === "https:"
+        ? https
+        : target.protocol === "http:"
+          ? http
+          : null;
+    if (!lib) {
+      reject(
+        new Error(`unsupported URL scheme ${target.protocol} in ${req.url}`),
+      );
+      return;
+    }
+    const payload =
+      req.body === undefined ? undefined : new TextEncoder().encode(req.body);
+    const headers: Record<string, string> = { ...req.headers };
+    if (payload) headers["Content-Length"] = String(payload.byteLength);
+
+    let outcome: { res: HttpResponse } | { err: Error } | null = null;
+    const fail = (err: Error) => {
+      if (!outcome) outcome = { err };
+    };
+
+    const request = lib.request(
+      target,
+      { method: req.method, headers },
+      (response) => {
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        response.on("data", (chunk: Uint8Array) => {
+          size += chunk.byteLength;
+          if (size > MAX_RESPONSE_BYTES) {
+            request.destroy(
+              new Error(
+                `response from ${req.url} exceeded ${MAX_RESPONSE_BYTES} bytes`,
+              ),
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on("end", () => {
+          if (outcome) return;
+          const body = new Uint8Array(size);
+          let at = 0;
+          for (const c of chunks) {
+            body.set(c, at);
+            at += c.byteLength;
+          }
+          outcome = {
+            res: {
+              status: response.statusCode ?? 0,
+              text: new TextDecoder().decode(body),
+            },
+          };
+        });
+        response.on("error", (err) => fail(err));
+      },
     );
+
+    const timer = window.setTimeout(() => {
+      request.destroy(
+        new Error(`request to ${req.url} timed out after ${req.timeoutMs}ms`),
+      );
+    }, req.timeoutMs);
+
+    request.on("error", (err) => fail(err));
+    // `close` is the one event that always comes last, after `end` on
+    // success and after `error` on a failure or a destroy.
+    request.on("close", () => {
+      window.clearTimeout(timer);
+      const done = outcome ?? {
+        err: new Error(`connection to ${req.url} closed without a response`),
+      };
+      if ("res" in done) resolve(done.res);
+      else reject(done.err);
+    });
+
+    if (payload) request.write(payload);
+    request.end();
   });
-  return Promise.race([work, timeout]).finally(() => {
-    if (timer) clearTimeout(timer);
-  }) as Promise<T>;
 }
 
-export const defaultHttpPost: HttpPost = async ({
-  url,
-  headers,
-  body,
-  timeoutMs,
-}) => {
-  const res = await withTimeout(
-    requestUrl({ url, method: "POST", headers, body, throw: false }),
-    timeoutMs,
-    "embeddings request",
-  );
-  return { status: res.status, text: res.text };
-};
+export const defaultHttpPost: HttpPost = ({ url, headers, body, timeoutMs }) =>
+  nodeHttpRequest({ url, method: "POST", headers, body, timeoutMs });
 
-export const defaultHttpGet: HttpGet = async ({ url, headers, timeoutMs }) => {
-  const res = await withTimeout(
-    requestUrl({ url, method: "GET", headers, throw: false }),
-    timeoutMs,
-    "request",
-  );
-  return { status: res.status, text: res.text };
-};
+export const defaultHttpGet: HttpGet = ({ url, headers, timeoutMs }) =>
+  nodeHttpRequest({ url, method: "GET", headers, timeoutMs });
 
 /** 429 and 5xx are worth another try; 4xx is a config error, not a blip. */
 function isRetryableStatus(status: number): boolean {
@@ -154,7 +259,7 @@ function isRetryableStatus(status: number): boolean {
 }
 
 const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+  new Promise((resolve) => window.setTimeout(resolve, ms));
 
 /**
  * Turn a failed response into a message a user can act on. The raw body
@@ -242,8 +347,8 @@ function toUnitVector(embedding: unknown): Float32Array {
     vec = new Float32Array(embedding.length);
     for (let i = 0; i < embedding.length; i++) {
       const n = embedding[i];
-      if (typeof n !== "number" || !Number.isFinite(n)) {
-        throw new Error("embeddings response contained a non-finite value");
+      if (typeof n !== "number") {
+        throw new Error("embeddings response contained a non-numeric value");
       }
       vec[i] = n;
     }
@@ -263,6 +368,18 @@ function toUnitVector(embedding: unknown): Float32Array {
 
   if (vec.length === 0)
     throw new Error("embeddings response had an empty vector");
+  // Checked after the conversion, not on the parsed numbers: a JSON
+  // number above float32's range (3.4e38) is finite as a double and
+  // becomes Infinity in the store, and the base64 form can carry NaN or
+  // Infinity bit patterns directly. Either one would poison every dot
+  // product it takes part in, so the whole response is refused.
+  for (let i = 0; i < vec.length; i++) {
+    if (!Number.isFinite(vec[i])) {
+      throw new Error(
+        `embeddings response contained a value that is not a finite float32 (${vec[i]} at position ${i})`,
+      );
+    }
+  }
   return normalizeInPlace(vec);
 }
 
@@ -342,25 +459,50 @@ export type RemoteProviderDeps = {
   get?: HttpGet;
 };
 
+/**
+ * The provider's configuration, read on every call. A function rather
+ * than a value because the provider outlives a settings change: the
+ * indexer and the chooser hold the provider object, and a new server
+ * address or API key (which keep the store key, since they do not
+ * change the vectors) must reach the next request without rebuilding
+ * either of them.
+ */
+export type RemoteConfigSource = () => RemoteEmbeddingConfig;
+
 class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
   readonly providerKey: string;
+  /**
+   * Fixed for the provider's life: the width is part of the store key,
+   * so a config with another width belongs to another provider.
+   */
   readonly dimensions: number;
-  readonly maxInputTokens: number;
 
   private readonly post: HttpPost;
   private readonly get: HttpGet;
-  private availability: { ok: boolean; at: number } | null = null;
+  /**
+   * The cached reachability verdict and the config it was taken
+   * against: a verdict about the previous server says nothing about
+   * the new one.
+   */
+  private availability: {
+    ok: boolean;
+    at: number;
+    cfg: RemoteEmbeddingConfig;
+  } | null = null;
 
   constructor(
     providerKey: string,
-    private readonly cfg: RemoteEmbeddingConfig,
+    private readonly config: RemoteConfigSource,
     deps: RemoteProviderDeps = {},
   ) {
     this.providerKey = providerKey;
-    this.dimensions = cfg.dimensions;
-    this.maxInputTokens = cfg.maxInputTokens;
+    this.dimensions = config().dimensions;
     this.post = deps.post ?? defaultHttpPost;
     this.get = deps.get ?? defaultHttpGet;
+  }
+
+  get maxInputTokens(): number {
+    return this.config().maxInputTokens;
   }
 
   /**
@@ -369,7 +511,7 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
    * chunker's budget and the user owns it.
    */
   getMaxInputTokens(): Promise<number> {
-    return Promise.resolve(this.maxInputTokens);
+    return Promise.resolve(this.config().maxInputTokens);
   }
 
   /** Nothing is downloaded into the vault — the model lives server-side. */
@@ -387,15 +529,20 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
    * probe per file.
    */
   async isAvailable(): Promise<boolean> {
+    const cfg = this.config();
     const now = Date.now();
-    if (this.availability && now - this.availability.at < AVAILABILITY_TTL_MS) {
+    if (
+      this.availability &&
+      this.availability.cfg === cfg &&
+      now - this.availability.at < AVAILABILITY_TTL_MS
+    ) {
       return this.availability.ok;
     }
     let ok = false;
     try {
       const res = await this.get({
-        url: resolveEndpoint(this.cfg.baseUrl, "models"),
-        headers: authHeaders(this.cfg.apiKey),
+        url: resolveEndpoint(cfg.baseUrl, "models"),
+        headers: authHeaders(cfg.apiKey),
         timeoutMs: AVAILABILITY_TIMEOUT_MS,
       });
       // Any HTTP answer means something is listening and reachable. A
@@ -405,12 +552,16 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
     } catch (err) {
       logger.warn("remote embeddings: server unreachable", {
         providerKey: this.providerKey,
-        baseUrl: this.cfg.baseUrl,
+        baseUrl: cfg.baseUrl,
         error: err instanceof Error ? err.message : String(err),
       });
       ok = false;
     }
-    this.availability = { ok, at: Date.now() };
+    // Only a success is cached. A failure is re-probed every time, so a
+    // Retry pressed right after starting the server is not answered
+    // from a verdict taken while it was still down; the only caller is
+    // the start of a build, so this costs one short request per build.
+    this.availability = ok ? { ok, at: Date.now(), cfg } : null;
     return ok;
   }
 
@@ -419,6 +570,9 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
     role: "document" | "query",
   ): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
+    // One config for the whole call, so a settings change mid-call
+    // cannot split one note's chunks across two servers or prompts.
+    const cfg = this.config();
 
     // Clamp BEFORE prompting so the instruction prefix is never what
     // gets cut. The chunker's atomic-code-fence rule (see chunker.ts)
@@ -431,16 +585,16 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
     let clamped = 0;
     const prompted = texts.map((t) => {
       const body =
-        t.length > this.cfg.maxInputChars
-          ? (clamped++, t.slice(0, this.cfg.maxInputChars))
+        t.length > cfg.maxInputChars
+          ? (clamped++, t.slice(0, cfg.maxInputChars))
           : t;
-      return applyRolePrompt(body, role, this.cfg.queryInstruction);
+      return applyRolePrompt(body, role, cfg.queryInstruction);
     });
     if (clamped > 0) {
       logger.warn("remote embeddings: truncated oversized input", {
         providerKey: this.providerKey,
         count: clamped,
-        maxInputChars: this.cfg.maxInputChars,
+        maxInputChars: cfg.maxInputChars,
         longest: Math.max(...texts.map((t) => t.length)),
       });
     }
@@ -450,14 +604,14 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
     // requests do not make it finish sooner and do make it OOM.
     for (const batch of packBatches(
       prompted,
-      this.cfg.batchSize,
-      this.cfg.maxRequestChars,
+      cfg.batchSize,
+      cfg.maxRequestChars,
     )) {
-      const vectors = await this.embedBatch(batch);
+      const vectors = await this.embedBatch(batch, cfg);
       for (const v of vectors) {
         if (v.length !== this.dimensions) {
           throw new Error(
-            `remote embeddings: model "${this.cfg.model}" returned ${v.length}-d vectors, but this index was built at ${this.dimensions}-d. Re-run "Test connection" in settings to re-detect the width.`,
+            `remote embeddings: model "${cfg.model}" returned ${v.length}-d vectors, but this index was built at ${this.dimensions}-d. Re-run "Test connection" in settings to re-detect the width.`,
           );
         }
         out.push(v);
@@ -466,10 +620,13 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
     return out;
   }
 
-  private async embedBatch(batch: string[]): Promise<Float32Array[]> {
-    const url = resolveEndpoint(this.cfg.baseUrl, "embeddings");
+  private async embedBatch(
+    batch: string[],
+    cfg: RemoteEmbeddingConfig,
+  ): Promise<Float32Array[]> {
+    const url = resolveEndpoint(cfg.baseUrl, "embeddings");
     const body = JSON.stringify({
-      model: this.cfg.model,
+      model: cfg.model,
       input: batch,
       encoding_format: "float",
     });
@@ -479,13 +636,13 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
       try {
         const res = await this.post({
           url,
-          headers: authHeaders(this.cfg.apiKey),
+          headers: authHeaders(cfg.apiKey),
           body,
-          timeoutMs: this.cfg.timeoutMs,
+          timeoutMs: cfg.timeoutMs,
         });
         if (res.status >= 200 && res.status < 300) {
           // A successful call is also fresh evidence of reachability.
-          this.availability = { ok: true, at: Date.now() };
+          this.availability = { ok: true, at: Date.now(), cfg };
           return parseEmbeddingsResponse(res.text, batch.length);
         }
         const message = describeFailure(url, res);
@@ -517,12 +674,19 @@ class RemoteEmbeddingProviderImpl implements EmbeddingProvider {
   }
 }
 
+/**
+ * `cfg` may be a fixed config or a source read on every call; the
+ * wiring passes a source so a re-pointed server reaches indexers that
+ * already exist. The width is taken once, at construction.
+ */
 export function createRemoteEmbeddingProvider(
   providerKey: string,
-  cfg: RemoteEmbeddingConfig,
+  cfg: RemoteEmbeddingConfig | RemoteConfigSource,
   deps: RemoteProviderDeps = {},
 ): EmbeddingProvider {
-  return new RemoteEmbeddingProviderImpl(providerKey, cfg, deps);
+  const source: RemoteConfigSource =
+    typeof cfg === "function" ? cfg : () => cfg;
+  return new RemoteEmbeddingProviderImpl(providerKey, source, deps);
 }
 
 /**

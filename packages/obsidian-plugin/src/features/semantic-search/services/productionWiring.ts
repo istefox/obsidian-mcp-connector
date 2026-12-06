@@ -44,12 +44,14 @@ import { createMultilingualE5Provider } from "./multilingualE5Provider";
 import {
   createRemoteEmbeddingProvider,
   probeRemoteDimensions,
+  type RemoteProviderDeps,
 } from "./remoteEmbeddingProvider";
 import {
   mergeRemoteSettings,
   remoteProviderKey,
   resolveRemoteConfig,
   type EmbeddingProvider,
+  type RemoteEmbeddingConfig,
   type RemoteEmbeddingSettings,
   type SemanticSearchSettings,
 } from "../types";
@@ -58,6 +60,7 @@ import type { VaultAdapter } from "./store";
 import { FORMAT_VERSION, SEGMENT_COUNT } from "./store";
 import {
   createLiveIndexer,
+  EmbeddingProviderUnavailableError,
   createLowPowerIndexer,
   type SemanticIndexer,
   type VaultLike,
@@ -86,7 +89,14 @@ const START_RETRY_CAP_MS = 10 * 60_000;
 
 export async function wireSemanticSearch(
   plugin: McpToolsPlugin,
-  { now = Date.now }: { now?: () => number } = {},
+  {
+    now = Date.now,
+    remoteHttp = {},
+  }: {
+    now?: () => number;
+    /** The remote provider's transport. Tests put a fake server here. */
+    remoteHttp?: RemoteProviderDeps;
+  } = {},
 ): Promise<SemanticSearchState | undefined> {
   const ssAdapter: VaultAdapter = {
     exists: (p) => plugin.app.vault.adapter.exists(p),
@@ -230,6 +240,20 @@ export async function wireSemanticSearch(
       ? [{ key: active.key, dims: active.provider.dimensions }]
       : [];
 
+  // The current config for each remote key this session has used. A
+  // key is model + width, so the settings that can change under one key
+  // are the ones that do not change the vectors: the server address,
+  // the API key, timeouts and batch sizes, the query instruction.
+  const remoteConfigs = new Map<string, RemoteEmbeddingConfig>();
+
+  /** What the settings banner says when a build found its provider gone. */
+  const unavailableMessage = (providerKey: string): string => {
+    const remote = remoteConfigs.get(providerKey);
+    return remote
+      ? `Could not reach the embedding server at ${remote.baseUrl}. Start it, then retry.`
+      : `The ${providerKey} model is not available. Retry once it is.`;
+  };
+
   const installRemote = (
     remote: RemoteEmbeddingSettings | undefined,
   ): string | null => {
@@ -240,13 +264,24 @@ export async function wireSemanticSearch(
       return null;
     }
     const key = remoteProviderKey(cfg.model, cfg.dimensions);
-    // Rebuilt unconditionally, because settings that do not change the
-    // key (the query instruction, batch size, timeout) still change how
-    // the provider behaves. The store and its indexer are keyed on
-    // model+width, so they survive that.
-    active.provider = createRemoteEmbeddingProvider(key, cfg);
+    remoteConfigs.set(key, cfg);
+    // One provider per key for the session, created on first use and
+    // never replaced. Indexers and the chooser capture the provider
+    // object, so replacing it would leave an indexer that already exists
+    // posting to the previous server with the previous key. The provider
+    // reads `remoteConfigs` on every call instead, and the new settings
+    // reach every holder at their next request.
+    let provider = embeddingProviders[key];
+    if (!provider) {
+      provider = createRemoteEmbeddingProvider(
+        key,
+        () => remoteConfigs.get(key) ?? cfg,
+        remoteHttp,
+      );
+      embeddingProviders[key] = provider;
+    }
+    active.provider = provider;
     active.key = key;
-    embeddingProviders[key] = active.provider;
     return key;
   };
 
@@ -261,6 +296,7 @@ export async function wireSemanticSearch(
       try {
         const dimensions = await probeRemoteDimensions(merged, {
           timeoutMs: 8_000,
+          post: remoteHttp.post,
         });
         // Cache it so subsequent loads cost nothing, and so the store
         // key is stable across restarts of the inference server.
@@ -576,7 +612,13 @@ export async function wireSemanticSearch(
         state.dlcIndexers?.set(providerKey, dlcIndexer);
       }
 
-      const work = existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      // `requireProvider`: this build ends in `markReady`, so a provider
+      // that is not there (a remote server that is not running) has to
+      // fail it. Skipping quietly, as a session start does, would mark
+      // an empty store ready and swap search onto it.
+      const work = existing
+        ? dlcIndexer.rebuildAll({ requireProvider: true })
+        : dlcIndexer.start({ requireProvider: true });
 
       work
         .then(() => {
@@ -606,7 +648,12 @@ export async function wireSemanticSearch(
           });
         })
         .catch((err) => {
-          const message = err instanceof Error ? err.message : String(err);
+          const message =
+            err instanceof EmbeddingProviderUnavailableError
+              ? unavailableMessage(providerKey)
+              : err instanceof Error
+                ? err.message
+                : String(err);
           _rebuildErrors.set(providerKey, message);
           logger.error("semantic-search: DLC rebuild failed", {
             providerKey,
@@ -695,12 +742,13 @@ export async function wireSemanticSearch(
      * Without it, configuring a server would need an Obsidian reload
      * before search could use it.
      *
-     * Note what this deliberately does NOT do: it never touches an
-     * existing store or indexer. A changed model or width produces a
-     * different key, so the old store stays on disk untouched and the
-     * new one starts empty — `applySettings` then sees an unready store
-     * and shows the rebuild banner rather than searching a store that
-     * does not exist yet.
+     * An unchanged key (a new server address, API key, timeout or
+     * instruction) reaches an indexer that already exists through the
+     * provider's config source, at its next request. A changed model or
+     * width produces a different key, so the old store stays on disk
+     * untouched and the new one starts empty — `applySettings` then sees
+     * an unready store and starts its build rather than searching a
+     * store that does not exist yet.
      */
     state.configureRemote = (next: SemanticSearchSettings): string | null =>
       installRemote(next.remote);

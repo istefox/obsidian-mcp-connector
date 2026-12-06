@@ -1,7 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import http from "node:http";
+import type { AddressInfo, Socket } from "node:net";
 import {
   applyRolePrompt,
   createRemoteEmbeddingProvider,
+  isLoopbackUrl,
+  nodeHttpRequest,
   listRemoteModels,
   normalizeInPlace,
   packBatches,
@@ -12,6 +16,7 @@ import {
   type HttpPost,
 } from "./remoteEmbeddingProvider";
 import {
+  fnv1a64Hex,
   mergeRemoteSettings,
   remoteProviderKey,
   resolveRemoteConfig,
@@ -125,6 +130,39 @@ describe("parseEmbeddingsResponse", () => {
     expect(Array.from(vec)).toEqual([0, 0, 0]);
   });
 
+  test("refuses a number that is finite as a double but not as a float32", () => {
+    // 1e39 parses fine and is Number.isFinite, then becomes Infinity in
+    // the Float32Array the store keeps.
+    expect(() =>
+      parseEmbeddingsResponse(JSON.stringify(vectorsBody([[1e39, 0, 0]])), 1),
+    ).toThrow(/not a finite float32/);
+  });
+
+  test("refuses NaN and Infinity carried in the base64 form", () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      const bytes = new Uint8Array(new Float32Array([0.5, bad, 0.5]).buffer);
+      const b64 = btoa(String.fromCharCode(...bytes));
+      expect(() =>
+        parseEmbeddingsResponse(
+          JSON.stringify({ data: [{ index: 0, embedding: b64 }] }),
+          1,
+        ),
+      ).toThrow(/not a finite float32/);
+    }
+  });
+
+  test("accepts a finite base64 vector", () => {
+    const bytes = new Uint8Array(new Float32Array([3, 4, 0]).buffer);
+    const b64 = btoa(String.fromCharCode(...bytes));
+    const [v] = parseEmbeddingsResponse(
+      JSON.stringify({ data: [{ index: 0, embedding: b64 }] }),
+      1,
+    );
+    expect(Array.from(v).map((x) => Math.round(x * 10) / 10)).toEqual([
+      0.6, 0.8, 0,
+    ]);
+  });
+
   test("surfaces a non-JSON body", () => {
     expect(() => parseEmbeddingsResponse("<html>502</html>", 1)).toThrow(
       /not JSON/,
@@ -153,17 +191,36 @@ describe("applyRolePrompt", () => {
 });
 
 describe("remoteProviderKey", () => {
-  test("encodes model and width, and is filesystem-safe", () => {
+  test("is a readable slug plus a hash of the exact id and the width, and is filesystem-safe", () => {
     expect(remoteProviderKey("text-embedding-f2llm-v2-1.7b", 2048)).toBe(
-      "remote-text-embedding-f2llm-v2-1.7b-2048",
+      `remote-text-embedding-f2llm-v2-1.7b-${fnv1a64Hex("text-embedding-f2llm-v2-1.7b")}-2048`,
     );
-    expect(remoteProviderKey("vendor/Model Name:q8", 1024)).toBe(
-      "remote-vendor-model-name-q8-1024",
+    expect(remoteProviderKey("vendor/Model Name:q8", 1024)).toMatch(
+      /^remote-vendor-model-name-q8-[0-9a-f]{16}-1024$/,
     );
   });
 
   test("differs when the width differs, so stores never mix", () => {
     expect(remoteProviderKey("m", 768)).not.toBe(remoteProviderKey("m", 1024));
+  });
+
+  test("ids the slug cannot tell apart still get separate stores", () => {
+    const sameSlug = [
+      ["org/model", "org-model"],
+      ["Model", "model"],
+      ["a b", "a:b"],
+      [`${"x".repeat(40)}-small`, `${"x".repeat(40)}-large`],
+      ["модель", "模型"], // both slug to "model"
+    ];
+    for (const [a, b] of sameSlug) {
+      expect(remoteProviderKey(a, 768)).not.toBe(remoteProviderKey(b, 768));
+    }
+  });
+
+  test("fnv1a64Hex matches the published FNV-1a 64 vectors", () => {
+    expect(fnv1a64Hex("")).toBe("cbf29ce484222325");
+    expect(fnv1a64Hex("a")).toBe("af63dc4c8601ec8c");
+    expect(fnv1a64Hex("foobar")).toBe("85944171f73967e8");
   });
 });
 
@@ -299,6 +356,35 @@ describe("RemoteEmbeddingProvider.isAvailable", () => {
       },
     });
     expect(await provider.isAvailable()).toBe(false);
+  });
+
+  test("does not cache a failure, so a Retry right after starting the server succeeds", async () => {
+    let up = false;
+    const provider = createRemoteEmbeddingProvider("k", cfg(), {
+      get: async () => {
+        if (!up) throw new Error("ECONNREFUSED");
+        return { status: 200, text: "{}" };
+      },
+    });
+    expect(await provider.isAvailable()).toBe(false);
+    up = true;
+    expect(await provider.isAvailable()).toBe(true);
+  });
+
+  test("a cached success does not carry over to a new server", async () => {
+    const probed: string[] = [];
+    let current = cfg({ baseUrl: "http://a" });
+    const provider = createRemoteEmbeddingProvider("k", () => current, {
+      get: async ({ url }) => {
+        probed.push(url);
+        if (url.startsWith("http://b")) throw new Error("ECONNREFUSED");
+        return { status: 200, text: "{}" };
+      },
+    });
+    expect(await provider.isAvailable()).toBe(true);
+    current = cfg({ baseUrl: "http://b" });
+    expect(await provider.isAvailable()).toBe(false);
+    expect(probed).toEqual(["http://a/v1/models", "http://b/v1/models"]);
   });
 
   test("caches the verdict instead of probing per file", async () => {
@@ -453,5 +539,209 @@ describe("oversized-input guards", () => {
     await provider.embed([chunk, chunk, chunk, chunk], "document");
     expect(calls).toHaveLength(2);
     expect((calls[0].input as string[]).length).toBe(2);
+  });
+});
+
+describe("config source", () => {
+  test("every request reads the current server, key and instruction", async () => {
+    const seen: Array<{ url: string; auth?: string; input: string[] }> = [];
+    let current = cfg({
+      baseUrl: "http://a",
+      apiKey: "one",
+      queryInstruction: "",
+    });
+    const provider = createRemoteEmbeddingProvider("k", () => current, {
+      post: async ({ url, headers, body }) => {
+        const { input } = JSON.parse(body) as { input: string[] };
+        seen.push({ url, auth: headers.Authorization, input });
+        return {
+          status: 200,
+          text: JSON.stringify(vectorsBody(input.map(() => [1, 0, 0]))),
+        };
+      },
+    });
+    await provider.embed(["q"], "query");
+    current = cfg({
+      baseUrl: "http://b",
+      apiKey: "two",
+      queryInstruction: "Find it",
+    });
+    await provider.embed(["q"], "query");
+    expect(seen).toEqual([
+      { url: "http://a/v1/embeddings", auth: "Bearer one", input: ["q"] },
+      {
+        url: "http://b/v1/embeddings",
+        auth: "Bearer two",
+        input: ["Instruct: Find it\nQuery: q"],
+      },
+    ]);
+  });
+
+  test("the width is fixed at construction: it is part of the store key", () => {
+    let current = cfg({ dimensions: 3 });
+    const provider = createRemoteEmbeddingProvider("k", () => current);
+    current = cfg({ dimensions: 8 });
+    expect(provider.dimensions).toBe(3);
+  });
+});
+
+describe("isLoopbackUrl", () => {
+  test("names this machine", () => {
+    for (const url of [
+      "http://localhost:1234",
+      "http://LOCALHOST:1234/v1",
+      "http://api.localhost",
+      "http://127.0.0.1:8080",
+      "http://127.4.5.6",
+      "http://[::1]:1234",
+    ]) {
+      expect(isLoopbackUrl(url)).toBe(true);
+    }
+  });
+
+  test("anything else reads as remote, including names that only resolve to loopback", () => {
+    for (const url of [
+      "http://192.168.1.10:1234",
+      "https://api.example.com",
+      "http://localhost.example.com",
+      "http://128.0.0.1",
+      "localhost:1234", // no scheme: not a URL the provider can use
+    ]) {
+      expect(isLoopbackUrl(url)).toBe(false);
+    }
+  });
+});
+
+/**
+ * The real transport against a real local server. The server records,
+ * per connection, when the request arrived and when its socket closed,
+ * so the tests can see what the server saw rather than what the client
+ * believed.
+ */
+describe("nodeHttpRequest against a local server", () => {
+  type Seen = { arrivedAt: number; closedAt?: number; aborted: boolean };
+  let server: http.Server | null = null;
+  const sockets = new Set<Socket>();
+  /** Drops every open connection, then stops listening. */
+  const shutDown = async () => {
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = null;
+  };
+
+  async function start(
+    handler: (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+      n: number,
+    ) => void,
+  ): Promise<{ url: string; seen: Seen[] }> {
+    const seen: Seen[] = [];
+    server = http.createServer((req, res) => {
+      const entry: Seen = { arrivedAt: performance.now(), aborted: false };
+      seen.push(entry);
+      res.on("close", () => {
+        entry.closedAt = performance.now();
+        entry.aborted = !res.writableFinished;
+      });
+      handler(req, res, seen.length);
+    });
+    server.on("connection", (socket: Socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) =>
+      server!.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const { port } = server.address() as AddressInfo;
+    return { url: `http://127.0.0.1:${port}`, seen };
+  }
+
+  afterEach(async () => {
+    if (server) await shutDown();
+  });
+
+  test("returns status and body", async () => {
+    const { url } = await start((_req, res) => {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end('{"ok":true}');
+    });
+    const res = await nodeHttpRequest({
+      url,
+      method: "POST",
+      headers: {},
+      body: "{}",
+      timeoutMs: 2000,
+    });
+    expect(res).toEqual({ status: 201, text: '{"ok":true}' });
+  });
+
+  test("a timeout closes the connection, and settles only after it is closed", async () => {
+    const { url, seen } = await start(() => {
+      // Never answers: a server busy on a long batch.
+    });
+    const started = performance.now();
+    await expect(
+      nodeHttpRequest({
+        url,
+        method: "POST",
+        headers: {},
+        body: "{}",
+        timeoutMs: 150,
+      }),
+    ).rejects.toThrow(/timed out after 150ms/);
+    const settled = performance.now();
+    expect(settled - started).toBeGreaterThanOrEqual(140);
+    // Give the server's side of the close a moment to be observed.
+    for (let i = 0; i < 20 && seen[0]?.closedAt === undefined; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(seen).toHaveLength(1);
+    expect(seen[0].aborted).toBe(true);
+    expect(seen[0].closedAt).toBeDefined();
+  });
+
+  test("a provider retry never overlaps the request that timed out", async () => {
+    const { url, seen } = await start((req, res, n) => {
+      if (n === 1) return; // first attempt hangs until the client gives up
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const { input } = JSON.parse(body) as { input: string[] };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(vectorsBody(input.map(() => [1, 0, 0]))));
+      });
+    });
+    const provider = createRemoteEmbeddingProvider(
+      "k",
+      cfg({ baseUrl: url, timeoutMs: 150 }),
+    );
+    const [v] = await provider.embed(["text"], "document");
+    expect(v.length).toBe(3);
+    expect(seen).toHaveLength(2);
+    expect(seen[0].aborted).toBe(true);
+    // The server had already seen the first connection close when the
+    // retry arrived: never two of this client's requests at once.
+    expect(seen[0].closedAt!).toBeLessThanOrEqual(seen[1].arrivedAt);
+  });
+
+  test("refuses a scheme it cannot speak, without a request", async () => {
+    await expect(
+      nodeHttpRequest({
+        url: "ftp://x/v1/embeddings",
+        method: "GET",
+        headers: {},
+        timeoutMs: 100,
+      }),
+    ).rejects.toThrow(/unsupported URL scheme ftp:/);
+  });
+
+  test("a refused connection is an error, not a hang", async () => {
+    const { url } = await start(() => {});
+    await shutDown();
+    await expect(
+      nodeHttpRequest({ url, method: "GET", headers: {}, timeoutMs: 2000 }),
+    ).rejects.toThrow(/ECONNREFUSED/);
   });
 });
