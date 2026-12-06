@@ -81,6 +81,7 @@ describe("semantic-search setup — settings load/merge/persist", () => {
       provider: "smart-connections" as const,
       indexingMode: "low-power" as const,
       unloadModelWhenIdle: false,
+      fullSpeedWhileRebuilding: false,
     };
     const { plugin, getSaveCount } = makePluginStub({
       semanticSearch: fullSettings,
@@ -89,6 +90,20 @@ describe("semantic-search setup — settings load/merge/persist", () => {
 
     expect(state.settings).toEqual(fullSettings);
     expect(getSaveCount()).toBe(0); // no persist needed
+  });
+
+  test("settings saved before fullSpeedWhileRebuilding existed load with it off", async () => {
+    const { plugin } = makePluginStub({
+      semanticSearch: {
+        provider: "native",
+        indexingMode: "live",
+        unloadModelWhenIdle: true,
+      },
+    });
+    const state = await setupOrThrow(plugin);
+
+    expect(state.settings.fullSpeedWhileRebuilding).toBe(false);
+    expect(state.settings.unloadModelWhenIdle).toBe(true);
   });
 
   test("malformed settings → fallback defaults + log, persist sanitized", async () => {

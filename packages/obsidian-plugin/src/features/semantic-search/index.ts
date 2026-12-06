@@ -196,6 +196,13 @@ export type SemanticSearchState = {
    */
   dlcIndexers?: Map<string, SemanticIndexer> | null;
   /**
+   * Synchronously puts Chromium background throttling back on and drops
+   * every holder. The plugin unload calls it before its first await:
+   * the stops that follow wait for pending rebuilds, and Obsidian does
+   * not wait for `onunload`. Idempotent.
+   */
+  releaseBackgroundThrottle?: (() => void) | null;
+  /**
    * Drop every embedding whose file now sits under a hidden folder, in
    * every provider store, and return how many paths were removed.
    *
