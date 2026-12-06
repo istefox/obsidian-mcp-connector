@@ -28,6 +28,7 @@ import {
   setMockFileStat,
 } from "$/test-setup";
 import { captureLogLines } from "$/shared/log/logCapture";
+import { VECTOR_PROBE_KEY } from "./vectorProbeHook";
 
 /** In-memory adapter tracking text + binary files and remove() calls. */
 function memAdapter() {
@@ -369,6 +370,22 @@ describe("diagnostic log — semantic-search started", () => {
       expect((started[0]?.fields.provider as string).length).toBeGreaterThan(0);
     } finally {
       await state?.teardown();
+    }
+  });
+
+  test("a probe build's hook is installed by wiring and removed by teardown (#680)", async () => {
+    const before = process.env.MCP_VECTOR_PROBE;
+    process.env.MCP_VECTOR_PROBE = "1";
+    try {
+      const state = await wireSemanticSearch(wiringPlugin());
+      expect(state).toBeDefined();
+      expect(VECTOR_PROBE_KEY in globalThis).toBe(true);
+      await state?.teardown();
+      expect(VECTOR_PROBE_KEY in globalThis).toBe(false);
+    } finally {
+      if (before === undefined) delete process.env.MCP_VECTOR_PROBE;
+      else process.env.MCP_VECTOR_PROBE = before;
+      delete (globalThis as Record<string, unknown>)[VECTOR_PROBE_KEY];
     }
   });
 });
