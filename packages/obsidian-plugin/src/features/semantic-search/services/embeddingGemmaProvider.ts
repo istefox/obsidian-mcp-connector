@@ -16,6 +16,11 @@ export const EMBEDDING_GEMMA_BACKEND = "wasm" as const;
 export const EMBEDDING_GEMMA_MODEL_ID =
   "onnx-community/embeddinggemma-300m-ONNX";
 
+// 2K-context model: padding to the longest text in the batch makes
+// attention memory batch × seq², which can OOM integrated GPUs at the
+// default batch of 8. Read by the vector probe's model table too (#680).
+export const EMBEDDING_GEMMA_BATCH_SIZE = 4;
+
 export function createEmbeddingGemmaProvider(
   pipelineFactory: PipelineFactory,
 ): EmbeddingProvider {
@@ -36,9 +41,6 @@ export function createEmbeddingGemmaProvider(
     // The model's own sentence vector, Dense layers included. Mean
     // pooling the token states skips them (sentenceEmbeddingPipeline.ts).
     pipelineFactory: withSentenceEmbedding(pipelineFactory),
-    // 2K-context model: padding to the longest text in the batch makes
-    // attention memory batch × seq², which can OOM integrated GPUs at
-    // the default batch of 8.
-    batchSize: 4,
+    batchSize: EMBEDDING_GEMMA_BATCH_SIZE,
   });
 }

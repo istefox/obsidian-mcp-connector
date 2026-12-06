@@ -9,6 +9,7 @@ import type {
   PipelineFn,
   ProgressEvent,
 } from "../../src/features/semantic-search/services/embedder";
+import { withSentenceEmbedding } from "../../src/features/semantic-search/services/sentenceEmbeddingPipeline";
 import type { VectorProbeHook } from "../../src/features/semantic-search/services/vectorProbeHook";
 import type { ProbeNote, ProbeQuery } from "./corpus";
 import { planProbeCases, type ProbeCase } from "./probeCases";
@@ -22,11 +23,14 @@ import {
 
 /** Same weights, two backends: the vectors must agree at least this much. */
 export const COSINE_THRESHOLD = 0.99;
-/** Production's batch size (transformersProvider.ts, embedder.ts). */
-const BATCH_SIZE = 8;
+/** Production's default batch size (transformersProvider.ts, embedder.ts). */
+const DEFAULT_BATCH_SIZE = 8;
 
 export type BackendRun = {
-  /** `main` or `worker`, read off the pipeline that came back. */
+  /**
+   * `worker` only for a worker pipeline that answered every call in a
+   * worker: one that gave up on its workers keeps `acceptsPriority`.
+   */
   thread: "main" | "worker";
   /** The `.onnx` files the library reported while loading. */
   files: string[];
@@ -94,7 +98,7 @@ async function embedOn(
   const dtype =
     backend === "webgpu" ? testCase.webgpuDtype : testCase.wasmDtype;
   const loadStart = performance.now();
-  const pipe: PipelineFn = await hook.pipelineFactory(
+  const raw: PipelineFn = await hook.pipelineFactory(
     testCase.model.modelId,
     onProgress,
     {
@@ -104,10 +108,16 @@ async function embedOn(
   );
   const loadMs = performance.now() - loadStart;
   try {
+    // The readout production stores: EmbeddingGemma's vector is the
+    // graph's `sentence_embedding`, through the same wrapper.
+    const pipe: PipelineFn = testCase.model.sentenceEmbedding
+      ? await withSentenceEmbedding(async () => raw)(testCase.model.modelId)
+      : raw;
+    const batchSize = testCase.model.batchSize ?? DEFAULT_BATCH_SIZE;
     const embed = async (texts: string[]): Promise<Float32Array[]> => {
       const out: Float32Array[] = [];
-      for (let start = 0; start < texts.length; start += BATCH_SIZE) {
-        const batch = texts.slice(start, start + BATCH_SIZE);
+      for (let start = 0; start < texts.length; start += batchSize) {
+        const batch = texts.slice(start, start + batchSize);
         const result = await pipe(batch, {
           pooling: "mean",
           normalize: true,
@@ -137,8 +147,12 @@ async function embedOn(
     return {
       vectors,
       run: {
-        // Only the worker pipeline queues its calls (ADR-0036).
-        thread: pipe.acceptsPriority === true ? "worker" : "main",
+        // Read after the calls, off the factory's own pipeline: the worker
+        // pipeline counts the calls it ran here after a takeover.
+        thread:
+          raw.acceptsPriority === true && raw.mainThreadCalls?.() === 0
+            ? "worker"
+            : "main",
         files: [...files].sort(),
         dimensions: vectors[0]?.length ?? 0,
         nonFinite: vectors.some(hasNonFinite),
@@ -149,7 +163,7 @@ async function embedOn(
       },
     };
   } finally {
-    await pipe.dispose?.();
+    await raw.dispose?.();
   }
 }
 

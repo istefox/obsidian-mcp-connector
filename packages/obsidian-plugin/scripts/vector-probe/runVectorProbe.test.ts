@@ -22,8 +22,18 @@ const HEALTHY: Record<string, number[]> = {
 type Behaviour = {
   /** Vector for a text on a backend. Default: `HEALTHY` on both. */
   vector?: (text: string, backend: "webgpu" | "wasm") => number[];
+  /**
+   * Vector the `sentence_embedding` readout gives. Default: the plain
+   * call's vector, so only a test that needs the two apart sets it.
+   */
+  sentence?: (text: string, backend: "webgpu" | "wasm") => number[];
   /** Whether the WASM load comes back as a worker pipeline. */
   wasmInWorker?: boolean;
+  /**
+   * A worker pipeline that gave up on its workers: it keeps
+   * `acceptsPriority` and answers every call on the main thread.
+   */
+  wasmTakeover?: boolean;
   failWebgpu?: string;
 };
 
@@ -33,8 +43,15 @@ function fakeHook(
   models: VectorProbeModel[],
   behaviour: Behaviour = {},
   machineBackend: "webgpu" | "wasm" = "webgpu",
-): { hook: VectorProbeHook; loads: Load[]; disposed: () => number } {
+): {
+  hook: VectorProbeHook;
+  loads: Load[];
+  disposed: () => number;
+  /** Each call's readout and batch size, in order. */
+  calls: { path: "pooled" | "sentence"; size: number }[];
+} {
   const loads: Load[] = [];
+  const calls: { path: "pooled" | "sentence"; size: number }[] = [];
   let disposed = 0;
   const hook: VectorProbeHook = {
     machineBackend: async () => machineBackend,
@@ -47,18 +64,41 @@ function fakeHook(
       }
       onProgress?.({ status: "done", file: `onnx/model_${backend}.onnx` });
       onProgress?.({ status: "done", file: "tokenizer.json" });
-      const pipe: PipelineFn = async (input) => {
-        const texts = Array.isArray(input) ? input : [input];
-        const rows = texts.map((text) =>
-          (behaviour.vector ?? ((t: string) => HEALTHY[t]!))(text, backend),
-        );
+      const plain = behaviour.vector ?? ((t: string) => HEALTHY[t]!);
+      const rowsFor = (texts: string[], path: "pooled" | "sentence") => {
+        calls.push({ path, size: texts.length });
+        const pick =
+          path === "sentence" ? (behaviour.sentence ?? plain) : plain;
+        const rows = texts.map((text) => pick(text, backend));
         return {
           data: new Float32Array(rows.flat()),
           dims: [rows.length, rows[0]!.length],
         };
       };
+      const asTexts = (input: string | string[]) =>
+        Array.isArray(input) ? input : [input];
+      let ranHere = 0;
+      const pipe: PipelineFn = async (input) => {
+        if (behaviour.wasmTakeover) ranHere++;
+        return rowsFor(asTexts(input), "pooled");
+      };
       if (backend === "wasm" && behaviour.wasmInWorker !== false) {
+        // The worker pipeline: the sentence readout runs over there.
         pipe.acceptsPriority = true;
+        pipe.mainThreadCalls = () => ranHere;
+        pipe.sentenceEmbedding = async (input) => {
+          if (behaviour.wasmTakeover) ranHere++;
+          return rowsFor(asTexts(input), "sentence");
+        };
+      } else {
+        // A Transformers.js pipeline: tokenizer and model on this side.
+        Object.assign(pipe, {
+          tokenizer: (texts: string[]) => texts,
+          model: async (texts: string[]) => {
+            const out = rowsFor(texts, "sentence");
+            return { sentence_embedding: out };
+          },
+        });
       }
       pipe.dispose = async () => {
         disposed++;
@@ -66,7 +106,7 @@ function fakeHook(
       return pipe;
     },
   };
-  return { hook, loads, disposed: () => disposed };
+  return { hook, loads, disposed: () => disposed, calls };
 }
 
 const base = { maxInputTokens: 256, queryPrefix: "q: ", passagePrefix: "" };
@@ -160,6 +200,71 @@ describe("runVectorProbe", () => {
     expect(result.perSentence).toBeUndefined();
     expect(result.notes).toEqual([
       "the WASM run was on the main thread, in the context WebGPU ran in",
+    ]);
+  });
+
+  test("a worker pipeline that ran its calls on the main thread is not a worker run", async () => {
+    // `acceptsPriority` survives the takeover: only the call count tells.
+    const { hook } = fakeHook([E5], { wasmTakeover: true });
+
+    const result = (await runVectorProbe(hook, { sentences: SENTENCES }))
+      .cases[0]!;
+
+    expect(result.wasm!.thread).toBe("main");
+    expect(result.verdict).toBe("invalid");
+    expect(result.notes).toEqual([
+      "the WASM run was on the main thread, in the context WebGPU ran in",
+    ]);
+  });
+
+  test("a sentence-embedding model is compared on that output, in its own batch size", async () => {
+    const GEMMA_LIKE: VectorProbeModel = {
+      ...E5,
+      label: "Gemma-like",
+      sentenceEmbedding: true,
+      batchSize: 2,
+    };
+    // Mean-pooled token states collapse on WebGPU; the stored readout
+    // does not. Probing the pooled path would report a false mismatch.
+    const { hook, calls } = fakeHook([GEMMA_LIKE], {
+      vector: (text, backend) =>
+        backend === "webgpu" ? [1, 1, 1] : HEALTHY[text]!,
+      sentence: (text) => HEALTHY[text]!,
+    });
+
+    const result = (await runVectorProbe(hook, { sentences: SENTENCES }))
+      .cases[0]!;
+
+    expect(result.verdict).toBe("ok");
+    // Both backends, main thread and worker, read `sentence_embedding`.
+    expect(calls.map((c) => c.path)).toEqual([
+      "sentence",
+      "sentence",
+      "sentence",
+      "sentence",
+    ]);
+    expect(calls.map((c) => c.size)).toEqual([2, 1, 2, 1]);
+  });
+
+  test("a model production mean-pools stays on the plain call, batch 8", async () => {
+    const { hook, calls } = fakeHook([E5], {
+      sentence: () => {
+        throw new Error("E5 must not read sentence_embedding");
+      },
+    });
+
+    const result = (
+      await runVectorProbe(hook, {
+        sentences: Array.from({ length: 9 }, (_, i) => SENTENCES[i % 3]!),
+      })
+    ).cases[0]!;
+
+    expect(result.verdict).toBe("ok");
+    expect(calls).toEqual([
+      { path: "pooled", size: 8 },
+      { path: "pooled", size: 1 },
+      { path: "pooled", size: 8 },
+      { path: "pooled", size: 1 },
     ]);
   });
 

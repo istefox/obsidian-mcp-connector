@@ -281,6 +281,9 @@ export async function createWorkerPipeline(
   // Set once the workers are given up on: no worker is started after
   // that, and with none left the calls run here, one at a time.
   let onMainThread = false;
+  // Calls answered here rather than in a worker. `acceptsPriority` stays
+  // set after a takeover, so it cannot say where a call ran; this can.
+  let mainThreadCalls = 0;
   const main: {
     loading: Promise<PipelineFn> | null;
     pipe: PipelineFn | null;
@@ -325,7 +328,9 @@ export async function createWorkerPipeline(
         main.sentence ??= wrapSentenceEmbedding(main.pipe);
         run = main.sentence;
       }
-      job.resolve(await run(job.input, job.opts));
+      const result = await run(job.input, job.opts);
+      mainThreadCalls += 1;
+      job.resolve(result);
     } catch (err) {
       job.reject(toError(err));
     } finally {
@@ -569,6 +574,7 @@ export async function createWorkerPipeline(
   pipe.acceptsPriority = true;
   pipe.concurrency = () => (onMainThread ? Math.max(1, slots.length) : maxSize);
   pipe.sentenceEmbedding = (input, callOpts) => submit(input, callOpts, true);
+  pipe.mainThreadCalls = () => mainThreadCalls;
   pipe.dispose = async () => {
     if (disposed) return;
     disposed = true;

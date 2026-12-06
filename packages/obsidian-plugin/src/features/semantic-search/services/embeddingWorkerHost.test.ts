@@ -114,6 +114,7 @@ describe("createWorkerPipeline", () => {
       max_length: 512,
       priority: "query",
     });
+    expect(pipe.mainThreadCalls!()).toBe(0);
 
     expect(lib.calls).toEqual([
       {
@@ -461,6 +462,10 @@ describe("createWorkerPipeline", () => {
       expect(t.here.calls[0]!.opts).toEqual({ pooling: "mean" });
       expect(t.unavailable()).toBe(1);
       expect(t.pipe.concurrency!()).toBe(1);
+      // `acceptsPriority` survives the takeover; the count says where the
+      // calls actually ran (the vector probe reads it, #680).
+      expect(t.pipe.acceptsPriority).toBe(true);
+      expect(t.pipe.mainThreadCalls!()).toBe(2);
 
       await t.pipe("doc-3");
       expect(t.workers).toHaveLength(1);

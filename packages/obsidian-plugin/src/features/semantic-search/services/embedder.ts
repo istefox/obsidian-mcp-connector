@@ -68,6 +68,13 @@ export type PipelineFn = ((
    */
   concurrency?: () => number;
   /**
+   * Set by the embedding worker pipeline: how many calls it has answered
+   * on the main thread after giving up on its workers. `acceptsPriority`
+   * stays set through that takeover, so it says nothing about where a
+   * call ran (the vector probe, #680, reads this instead).
+   */
+  mainThreadCalls?: () => number;
+  /**
    * Set by a pipeline that runs in an embedding worker: the same call,
    * reading the model's `sentence_embedding` output over there
    * (sentenceEmbeddingPipeline.ts).

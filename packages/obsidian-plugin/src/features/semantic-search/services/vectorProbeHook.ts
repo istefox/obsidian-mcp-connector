@@ -28,6 +28,14 @@ export type VectorProbeModel = {
   /** Set for a model production pins to one backend (ADR-0034). */
   backend?: PipelineLoadOpts["backend"];
   maxInputTokens: number;
+  /**
+   * Set for a model production reads through `withSentenceEmbedding`
+   * (EmbeddingGemma): its stored vector is the graph's
+   * `sentence_embedding` output, not mean-pooled token states.
+   */
+  sentenceEmbedding?: boolean;
+  /** Production's batch size for this model. Absent means 8. */
+  batchSize?: number;
   queryPrefix: string;
   passagePrefix: string;
 };
@@ -44,9 +52,17 @@ export type VectorProbeHook = {
   models: readonly VectorProbeModel[];
 };
 
+/**
+ * Installs the hook and returns its removal. The removal leaves a newer
+ * hook in place: Obsidian does not wait for `onunload`, so a reload can
+ * install the next one before this teardown runs.
+ */
 export function installVectorProbeHook(
   target: Record<string, unknown>,
   hook: VectorProbeHook,
-): void {
+): () => void {
   target[VECTOR_PROBE_KEY] = hook;
+  return () => {
+    if (target[VECTOR_PROBE_KEY] === hook) delete target[VECTOR_PROBE_KEY];
+  };
 }
