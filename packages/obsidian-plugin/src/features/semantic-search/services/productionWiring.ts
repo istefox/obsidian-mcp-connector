@@ -63,6 +63,10 @@ import {
 } from "./indexer";
 import { makeChunkerForProvider } from "./chunker";
 import {
+  createBackgroundThrottleGuard,
+  withFullSpeedRebuild,
+} from "./backgroundThrottle";
+import {
   guardChooserWithPolicy,
   guardProviderWithPolicy,
 } from "./policyGuardedProvider";
@@ -346,7 +350,12 @@ export async function wireSemanticSearch(
     // (backend-resolved via getMaxInputTokens()), with a small safety
     // margin for the task-prompt prefix prepended at embed time.
     const nativeChunker = makeChunkerForProvider(nativeEp);
-    const indexer =
+    // Opt-in "full speed while rebuilding": read live, so the toggle
+    // applies to the next rebuild without a plugin reload.
+    const throttleGuard = createBackgroundThrottleGuard({
+      enabled: () => state.settings.fullSpeedWhileRebuilding === true,
+    });
+    const rawIndexer =
       state.settings.indexingMode === "low-power"
         ? createLowPowerIndexer({
             vault: ssVault,
@@ -362,6 +371,8 @@ export async function wireSemanticSearch(
             store: nativeStore,
             isExcluded: ssIsExcluded,
           });
+    state.releaseBackgroundThrottle = () => throttleGuard.releaseAll();
+    const indexer = withFullSpeedRebuild(rawIndexer, throttleGuard);
     state.indexer = indexer;
 
     let indexerStarted = false;
@@ -459,13 +470,16 @@ export async function wireSemanticSearch(
       const ep = embeddingProviders[providerKey];
       if (!ep) return null;
       const dlcStore = registry.storeFor(providerKey, ep.dimensions);
-      return createLiveIndexer({
-        vault: ssVault,
-        chunker: makeChunkerForProvider(ep),
-        embedder: ep,
-        store: dlcStore,
-        isExcluded: ssIsExcluded,
-      });
+      return withFullSpeedRebuild(
+        createLiveIndexer({
+          vault: ssVault,
+          chunker: makeChunkerForProvider(ep),
+          embedder: ep,
+          store: dlcStore,
+          isExcluded: ssIsExcluded,
+        }),
+        throttleGuard,
+      );
     };
 
     // DLC rebuild hook — download + full index for one provider.
@@ -619,6 +633,10 @@ export async function wireSemanticSearch(
 
     state.teardown = async () => {
       closed = true;
+      // Restore first: the stops below wait for pending rebuilds, and
+      // Obsidian does not wait for onunload. A late release finds no
+      // holder left and does not restore a second time.
+      throttleGuard.releaseAll();
       // Always, not only after the first search: the settings "Rebuild"
       // button runs `rebuildAll()` on this indexer before any search has
       // started it, and stop() waits for that rebuild's writes.

@@ -81,6 +81,7 @@ describe("semantic-search setup — settings load/merge/persist", () => {
       provider: "smart-connections" as const,
       indexingMode: "low-power" as const,
       unloadModelWhenIdle: false,
+      fullSpeedWhileRebuilding: false,
     };
     const { plugin, getSaveCount } = makePluginStub({
       semanticSearch: fullSettings,
@@ -89,6 +90,20 @@ describe("semantic-search setup — settings load/merge/persist", () => {
 
     expect(state.settings).toEqual(fullSettings);
     expect(getSaveCount()).toBe(0); // no persist needed
+  });
+
+  test("settings saved before fullSpeedWhileRebuilding existed load with it off", async () => {
+    const { plugin } = makePluginStub({
+      semanticSearch: {
+        provider: "native",
+        indexingMode: "live",
+        unloadModelWhenIdle: true,
+      },
+    });
+    const state = await setupOrThrow(plugin);
+
+    expect(state.settings.fullSpeedWhileRebuilding).toBe(false);
+    expect(state.settings.unloadModelWhenIdle).toBe(true);
   });
 
   test("malformed settings → fallback defaults + log, persist sanitized", async () => {
@@ -414,6 +429,8 @@ describe("applySettings — UI swap path (T12)", () => {
     if (!result.success) throw new Error(result.error);
     result.state.registry = registry;
     const initialProvider = result.state.provider;
+    const initialSetting = result.state.settings.provider;
+    expect(result.state.providerSetting).toBe(initialSetting);
 
     await applySettings(plugin, result.state, {
       ...result.state.settings,
@@ -423,9 +440,55 @@ describe("applySettings — UI swap path (T12)", () => {
     // Store not marked ready → pendingProvider set, live provider unchanged.
     expect(result.state.pendingProvider).toBe("embedding-gemma-300m");
     expect(result.state.provider).toBe(initialProvider);
+    expect(result.state.providerSetting).toBe(initialSetting);
     // #344: pendingProviderStartedAt set alongside pendingProvider, used by
     // search_vault_smart to estimate retryAfterSeconds.
     expect(result.state.pendingProviderStartedAt).toBeTypeOf("number");
+
+    // Switch on to e5 before Gemma finishes, then Gemma finishes:
+    // production marks it ready and swaps through the chooser
+    // (productionWiring's post-build step) while e5 is still pending.
+    await applySettings(plugin, result.state, {
+      ...result.state.settings,
+      provider: "multilingual-e5-base",
+    });
+    expect(result.state.pendingProvider).toBe("multilingual-e5-base");
+    registry.markReady("embedding-gemma-300m");
+    if (!result.state.chooser) throw new Error("chooser missing");
+    result.state.provider = result.state.chooser(result.state.settings);
+    // The live provider now reads e5's unfinished store: the field must
+    // say so, or search would serve it as the "previous" index.
+    expect(result.state.providerSetting).toBe("multilingual-e5-base");
+  });
+
+  test("providerSetting names the setting the live provider was built from", async () => {
+    const { plugin } = makePluginStub();
+    const result = await setup(plugin);
+    if (!result.success) throw new Error(result.error);
+    const state = result.state;
+    state.chooser = () => ({ isReady: () => true, search: async () => [] });
+    let gemmaReady = false;
+    state.registry = {
+      isReady: () => gemmaReady,
+    } as unknown as NonNullable<typeof state.registry>;
+    state.startRebuildFor = () => {};
+    state.providerSetting = "native";
+
+    // Switch into an unready Gemma: the native provider keeps serving.
+    await applySettings(plugin, state, {
+      ...state.settings,
+      provider: "embedding-gemma",
+    });
+    expect(state.pendingProvider).toBe("embedding-gemma-300m");
+    expect(state.providerSetting).toBe("native");
+
+    // Once the index is ready, the next save swaps and records it.
+    gemmaReady = true;
+    await applySettings(plugin, state, {
+      ...state.settings,
+      provider: "embedding-gemma",
+    });
+    expect(state.providerSetting).toBe("embedding-gemma");
   });
 
   test("DLC: picking a provider whose store is not ready starts its build (#655)", async () => {

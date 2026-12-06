@@ -1166,4 +1166,47 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
       await state?.teardown();
     }
   });
+
+  test("releaseBackgroundThrottle restores throttling at once while a rebuild is still running", async () => {
+    const h = host({
+      semanticSearch: {
+        provider: "native",
+        indexingMode: "live",
+        unloadModelWhenIdle: false,
+        fullSpeedWhileRebuilding: true,
+      },
+    });
+    const calls: boolean[] = [];
+    const g = globalThis as { require?: unknown };
+    const hadRequire = Object.getOwnPropertyDescriptor(g, "require");
+    g.require = (id: string) =>
+      id === "electron"
+        ? {
+            remote: {
+              getCurrentWebContents: () => ({
+                setBackgroundThrottling: (v: boolean) => calls.push(v),
+              }),
+            },
+          }
+        : undefined;
+    const state = await wireSemanticSearch(h.plugin);
+    try {
+      // The rebuild never gets past the store: the adapter hangs.
+      (h.plugin.app.vault.adapter as { exists: unknown }).exists = () =>
+        new Promise<boolean>(() => {});
+      void state!.indexer!.rebuildAll().catch(() => {});
+      expect(calls).toEqual([false]);
+      state!.releaseBackgroundThrottle!();
+      expect(calls).toEqual([false, true]);
+      state!.releaseBackgroundThrottle!();
+      expect(calls).toEqual([false, true]);
+      // A rebuild queued behind the host's layout-ready callback starts
+      // after the unload began: it must not disable throttling again.
+      void state!.indexer!.rebuildAll().catch(() => {});
+      expect(calls).toEqual([false, true]);
+    } finally {
+      if (hadRequire) Object.defineProperty(g, "require", hadRequire);
+      else delete g.require;
+    }
+  });
 });
