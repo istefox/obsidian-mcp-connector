@@ -7,6 +7,7 @@
     DEFAULT_REMOTE_SETTINGS,
     DEFAULT_SEMANTIC_SETTINGS,
     remoteProviderKey,
+    remoteStoreFor,
     type RemoteEmbeddingSettings,
     type SemanticSearchSettings,
   } from "../types";
@@ -97,11 +98,9 @@
         registry.storeFor("multilingual-e5-base", 768).size() ||
         probed["multilingual-e5-base"] ||
         0;
-    } else if (provider === "remote" && registry && remote.dimensions > 0) {
-      const key = remoteProviderKey(remote.model, remote.dimensions);
-      storeSize = registry.storeFor(key, remote.dimensions).size() ||
-        probed[key] ||
-        0;
+    } else if (provider === "remote" && registry && remoteStoreFor(remote)) {
+      const { key, dims } = remoteStoreFor(remote)!;
+      storeSize = registry.storeFor(key, dims).size() || probed[key] || 0;
     } else {
       storeSize =
         (state?.store?.size?.() ?? 0) || probed["native-minilm-l6-v2"] || 0;
@@ -198,7 +197,7 @@
       const dimensions = await probeRemoteDimensions(remote);
       await persistRemote({ dimensions });
       testOk = true;
-      testMessage = `OK — ${remote.model} returns ${dimensions}-dimensional vectors. Index directory: ${remoteProviderKey(remote.model, dimensions)}`;
+      testMessage = `OK — ${remote.model} returns ${dimensions}-dimensional vectors. Index directory: ${remoteProviderKey(remote.model, dimensions, remote.baseUrl)}`;
       refreshStatus();
     } catch (e) {
       testMessage = e instanceof Error ? e.message : String(e);
@@ -249,8 +248,8 @@
         ? "embedding-gemma-300m"
         : settings.provider === "multilingual-e5-base"
           ? "multilingual-e5-base"
-          : settings.provider === "remote" && remote.dimensions > 0
-            ? remoteProviderKey(remote.model, remote.dimensions)
+          : settings.provider === "remote"
+            ? (remoteStoreFor(remote)?.key ?? null)
             : null;
 
     if (settings.provider === "remote" && !dlcProviderKey) {

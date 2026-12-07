@@ -267,7 +267,7 @@ export async function wireSemanticSearch(
       active.provider = null;
       return null;
     }
-    const key = remoteProviderKey(cfg.model, cfg.dimensions);
+    const key = remoteProviderKey(cfg.model, cfg.dimensions, cfg.baseUrl);
     remoteConfigs.set(key, cfg);
     // One provider per key for the session, created on first use and
     // never replaced. Indexers and the chooser capture the provider
@@ -637,10 +637,14 @@ export async function wireSemanticSearch(
       work
         .then(() => {
           // A rebuild that stop() cut short returns as if it had finished.
-          // Only teardown stops a DLC indexer, so a closed wiring means the
-          // index is partial: leave it unready and the banner up, and touch
-          // nothing that teardown is closing. The next session finishes it.
-          if (closed) return;
+          // Two things stop a DLC indexer: teardown, and retiring a remote
+          // indexer whose server or model is no longer selected. Either
+          // way the index is partial: leave it unready, and touch nothing
+          // that teardown is closing. A retired one is no longer this
+          // key's indexer; switching back builds the rest.
+          if (closed || state.dlcIndexers?.get(providerKey) !== dlcIndexer) {
+            return;
+          }
           const completion = (async () => {
             const dlcStore = registry.storeFor(providerKey, ep.dimensions);
             await dlcStore.flush();
@@ -767,6 +771,64 @@ export async function wireSemanticSearch(
     state.configureRemote = (next: SemanticSearchSettings): string | null =>
       installRemote(next.remote);
 
+    /**
+     * Make `keep` the only remote index with a live indexer. `keep` is
+     * the remote index now selected, or `null` when the provider is not
+     * "remote" at all. Called by `applySettings` on every save.
+     *
+     * Every other remote indexer is stopped. A remote indexer sends each
+     * edited note to its server; once the user points the provider at
+     * another server or model, or away from remote, that server may be
+     * one they meant to stop using, and its index is not the one being
+     * searched. Its store stays on disk with its ready mark, and a build
+     * it had in flight is cut short and left unready.
+     *
+     * If `keep` is ready but has no indexer — a switch back to a server
+     * or model used earlier this session — one is started. Its
+     * session-start pass picks up what changed while it was stopped. An
+     * index that is not ready is left to `startRebuildFor`, which
+     * `applySettings` calls next.
+     */
+    const _retiring = new Set<Promise<void>>();
+    state.syncRemoteIndexers = async (keep: string | null): Promise<void> => {
+      const stops: Promise<void>[] = [];
+      for (const [providerKey, dlcIndexer] of [...(state.dlcIndexers ?? [])]) {
+        if (providerKey === keep || !remoteConfigs.has(providerKey)) continue;
+        state.dlcIndexers?.delete(providerKey);
+        const stop = dlcIndexer.stop().catch((err) => {
+          logger.warn("semantic-search: remote indexer stop failed", {
+            providerKey,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+        _retiring.add(stop);
+        void stop.finally(() => _retiring.delete(stop));
+        stops.push(stop);
+        logger.info("semantic-search: stopped inactive remote indexer", {
+          providerKey,
+        });
+      }
+      await Promise.all(stops);
+      if (
+        keep &&
+        !closed &&
+        registry.isReady(keep) &&
+        !state.dlcIndexers?.has(keep) &&
+        !_rebuildingProviders.has(keep)
+      ) {
+        const dlcIndexer = buildDlcIndexer(keep);
+        if (dlcIndexer) {
+          state.dlcIndexers?.set(keep, dlcIndexer);
+          dlcIndexer.start().catch((err) => {
+            logger.error("semantic-search: remote indexer start failed", {
+              providerKey: keep,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      }
+    };
+
     state.teardown = async () => {
       closed = true;
       // Restore first: the stops below wait for pending rebuilds, and
@@ -796,6 +858,9 @@ export async function wireSemanticSearch(
         }
         state.dlcIndexers.clear();
       }
+      // Indexers retired just before teardown are out of the map but may
+      // still be draining to their stores.
+      await Promise.allSettled([..._retiring]);
       // A rebuild that stop() cut short takes the closed path at once. One
       // that had already finished may be mid-flush, and closing the registry
       // under it would let it write after teardown. Nothing here holds it

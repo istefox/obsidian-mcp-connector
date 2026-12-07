@@ -44,7 +44,7 @@ import type { EmbeddingStoreRegistry } from "./storeRegistry";
  *
  * The remote provider is deliberately absent: its key is derived at
  * runtime from the configured model and width
- * (`remoteProviderKey(model, dims)`), so both call sites take the
+ * (`remoteProviderKey(model, dims, baseUrl)`), so both call sites take the
  * active remote key as an extra argument instead.
  */
 export const ALL_PROVIDER_KEYS = [

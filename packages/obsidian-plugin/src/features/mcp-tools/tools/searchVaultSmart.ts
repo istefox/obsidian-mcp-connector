@@ -4,6 +4,7 @@ import type { App } from "obsidian";
 import type McpToolsPlugin from "$/main";
 import { isSmartConnectionsAvailable } from "$/features/semantic-search/services/providerFactory";
 import { pendingStoreKeyFor } from "$/features/semantic-search";
+import { remoteStoreFor } from "$/features/semantic-search/types";
 import { createExclusionFilter } from "$/shared/isUserIgnored";
 import {
   projectSmartSearchResults,
@@ -156,14 +157,29 @@ async function maybeSendProgress(
 }
 
 /**
- * Store key and vector size of each provider setting that has its own
- * downloadable index. Mirrors `DOWNLOADABLE_PROVIDER_KEYS` in
+ * Store key and vector size of each bundled provider setting that has
+ * its own downloadable index. Mirrors `DOWNLOADABLE_PROVIDER_KEYS` in
  * `semantic-search/index.ts`, plus the dimension `storeFor` needs.
  */
 const DLC_INDEXES: Partial<Record<string, { key: string; dims: number }>> = {
   "embedding-gemma": { key: "embedding-gemma-300m", dims: 768 },
   "multilingual-e5-base": { key: "multilingual-e5-base", dims: 768 },
 };
+
+/**
+ * The index a provider setting reads, for every setting built like a
+ * DLC one. "remote" has no fixed entry: its key and width come from the
+ * configured server and model, through the same derivation the wiring
+ * uses, and an incomplete block has no index (the chooser falls back to
+ * native, which this tool handles separately).
+ */
+function dlcIndexFor(
+  settings: SemanticState["settings"] | undefined,
+  provider: string | undefined,
+): { key: string; dims: number } | undefined {
+  if (provider === "remote") return remoteStoreFor(settings?.remote);
+  return provider ? DLC_INDEXES[provider] : undefined;
+}
 
 type SemanticState = NonNullable<McpToolsPlugin["semanticSearchState"]>;
 
@@ -187,7 +203,7 @@ function dlcIndexStatus(
   state: SemanticState,
   provider: string | undefined,
 ): DlcIndexStatus | null {
-  const entry = provider ? DLC_INDEXES[provider] : undefined;
+  const entry = dlcIndexFor(state.settings, provider);
   if (!entry || !state.registry) return null;
   if (state.registry.isReady(entry.key)) return null;
   if (state.isRebuildingFor?.(entry.key)) return { kind: "building", ...entry };
@@ -414,6 +430,10 @@ export async function searchVaultSmartHandler(
     state.pendingProvider === dlcStatus.key &&
     // Unknown origin: fail closed, a status rather than maybe-partial results.
     state.providerSetting != null &&
+    // A switch between two remote indexes (another server or model) keeps
+    // the setting "remote", so it takes the status path too: the live
+    // provider still points at the server the user switched away from,
+    // and the query is not sent there.
     state.providerSetting !== settings?.provider &&
     dlcIndexStatus(state, state.providerSetting) === null;
   if (dlcStatus && !servingPreviousIndex) {

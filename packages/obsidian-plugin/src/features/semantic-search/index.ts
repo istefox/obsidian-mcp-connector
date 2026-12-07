@@ -6,8 +6,7 @@ import {
 import { SettingsStore } from "$/shared/settingsStore";
 import {
   DEFAULT_SEMANTIC_SETTINGS,
-  remoteProviderKey,
-  resolveRemoteConfig,
+  remoteStoreFor,
   semanticSearchSettingsSchema,
   type SemanticSearchSettings,
 } from "./types";
@@ -216,9 +215,9 @@ export type SemanticSearchState = {
    */
   purgeExcludedFolders?: (() => Promise<number>) | null;
   /**
-   * Rebuild the remote embedding provider from a settings block and
-   * register it under its (model + width derived) store key, returning
-   * that key — or null when the block is incomplete.
+   * Point the remote embedding provider at a settings block and register
+   * it under its store key (server + model + width), returning that key
+   * — or null when the block is incomplete.
    *
    * Called by the settings UI immediately before `applySettings` so a
    * newly-configured or re-pointed server is live without an Obsidian
@@ -228,6 +227,14 @@ export type SemanticSearchState = {
   configureRemote?:
     | ((settings: SemanticSearchSettings) => string | null)
     | null;
+  /**
+   * Leave `keep` (`null`: none) the only remote index with a live
+   * indexer: stop the others, so a server or model the user switched
+   * away from receives no more notes, and resume `keep`'s indexer if its
+   * index is ready but stopped. Called by `applySettings`; wired by
+   * production setup.
+   */
+  syncRemoteIndexers?: ((keep: string | null) => Promise<void>) | null;
   teardown: () => Promise<void>;
 };
 
@@ -376,8 +383,7 @@ export function pendingStoreKeyFor(
   settings: SemanticSearchSettings,
 ): string | undefined {
   if (settings.provider === "remote") {
-    const cfg = resolveRemoteConfig(settings.remote);
-    return cfg ? remoteProviderKey(cfg.model, cfg.dimensions) : undefined;
+    return remoteStoreFor(settings.remote)?.key;
   }
   return DOWNLOADABLE_PROVIDER_KEYS[settings.provider];
 }
@@ -408,6 +414,12 @@ export async function applySettings(
   state.settings = next;
 
   const pendingKey = pendingStoreKeyFor(next);
+  // Only the selected remote index keeps a live indexer: a remote
+  // indexer posts every edited note to its server, and after a switch of
+  // server, model or provider that server is not the one chosen any more.
+  await state.syncRemoteIndexers?.(
+    next.provider === "remote" ? (pendingKey ?? null) : null,
+  );
   if (pendingKey && state.registry && !state.registry.isReady(pendingKey)) {
     // Store not yet built — surface the rebuild banner, keep old provider,
     // and start the download + index build right away (#655): picking

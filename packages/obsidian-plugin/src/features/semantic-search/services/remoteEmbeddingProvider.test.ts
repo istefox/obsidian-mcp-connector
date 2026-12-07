@@ -191,17 +191,23 @@ describe("applyRolePrompt", () => {
 });
 
 describe("remoteProviderKey", () => {
-  test("is a readable slug plus a hash of the exact id and the width, and is filesystem-safe", () => {
-    expect(remoteProviderKey("text-embedding-f2llm-v2-1.7b", 2048)).toBe(
-      `remote-text-embedding-f2llm-v2-1.7b-${fnv1a64Hex("text-embedding-f2llm-v2-1.7b")}-2048`,
+  const LM = "http://localhost:1234";
+
+  test("is a readable slug plus a hash of server and exact id, and the width; filesystem-safe", () => {
+    expect(remoteProviderKey("text-embedding-f2llm-v2-1.7b", 2048, LM)).toBe(
+      `remote-text-embedding-f2llm-v2-1.7b-${fnv1a64Hex(
+        "http://localhost:1234/v1/embeddings\ntext-embedding-f2llm-v2-1.7b",
+      )}-2048`,
     );
-    expect(remoteProviderKey("vendor/Model Name:q8", 1024)).toMatch(
+    expect(remoteProviderKey("vendor/Model Name:q8", 1024, LM)).toMatch(
       /^remote-vendor-model-name-q8-[0-9a-f]{16}-1024$/,
     );
   });
 
   test("differs when the width differs, so stores never mix", () => {
-    expect(remoteProviderKey("m", 768)).not.toBe(remoteProviderKey("m", 1024));
+    expect(remoteProviderKey("m", 768, LM)).not.toBe(
+      remoteProviderKey("m", 1024, LM),
+    );
   });
 
   test("ids the slug cannot tell apart still get separate stores", () => {
@@ -213,8 +219,41 @@ describe("remoteProviderKey", () => {
       ["модель", "模型"], // both slug to "model"
     ];
     for (const [a, b] of sameSlug) {
-      expect(remoteProviderKey(a, 768)).not.toBe(remoteProviderKey(b, 768));
+      expect(remoteProviderKey(a, 768, LM)).not.toBe(
+        remoteProviderKey(b, 768, LM),
+      );
     }
+  });
+
+  test("the same alias on another server is another index", () => {
+    for (const other of [
+      "http://192.168.1.20:1234",
+      "http://localhost:8080",
+      "https://localhost:1234",
+      "http://127.0.0.1:1234",
+      "http://localhost:1234/tei",
+    ]) {
+      expect(remoteProviderKey("embed", 768, other)).not.toBe(
+        remoteProviderKey("embed", 768, LM),
+      );
+    }
+  });
+
+  test("spellings of one endpoint are one index", () => {
+    const key = remoteProviderKey("embed", 768, LM);
+    for (const same of [
+      "http://localhost:1234/",
+      " http://LOCALHOST:1234 ",
+      "http://localhost:1234/v1",
+      "http://localhost:1234/v1/",
+      "http://localhost:1234/v1/embeddings",
+      "http://localhost:1234/v1/models",
+    ]) {
+      expect(remoteProviderKey("embed", 768, same)).toBe(key);
+    }
+    expect(remoteProviderKey("embed", 768, "http://h:80")).toBe(
+      remoteProviderKey("embed", 768, "http://h"),
+    );
   });
 
   test("fnv1a64Hex matches the published FNV-1a 64 vectors", () => {

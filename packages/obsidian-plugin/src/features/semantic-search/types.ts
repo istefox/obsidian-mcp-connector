@@ -173,6 +173,7 @@ export const DEFAULT_SEMANTIC_SETTINGS: SemanticSearchSettings = {
   // data.json on first load to store a configuration they never used.
   // Readers go through `mergeRemoteSettings`, which supplies the same
   // defaults on demand.
+
   // Off: a rebuild keeps Chromium's default background throttling.
   fullSpeedWhileRebuilding: false,
 };
@@ -232,18 +233,89 @@ export function resolveRemoteConfig(
 }
 
 /**
- * Store directory name for a remote model. The width is part of the key
- * so a model swap (or a server that changes its output width) lands in a
- * fresh directory instead of appending mismatched vectors to the old
- * one — the store throws on a width mismatch, and a rebuild the user did
- * not ask for is worse than a few stale megabytes on disk.
+ * The store a remote settings block indexes into, or `undefined` while
+ * the block is incomplete. The one derivation every reader uses — the
+ * wiring, `applySettings`, the settings panel and `search_vault_smart` —
+ * so none of them can disagree about which index "remote" means.
  */
-export function remoteProviderKey(model: string, dimensions: number): string {
-  // The slug is for a human reading the embeddings folder; it is lossy
-  // (case folded, punctuation collapsed, cut at 40), so it cannot be the
-  // identity on its own: "org/model" and "org-model" would share a
-  // store, and so would two long ids that differ after the cut. The hash
-  // of the exact id is the identity, and the slug is decoration.
+export function remoteStoreFor(
+  remote: RemoteEmbeddingSettings | undefined,
+): { key: string; dims: number } | undefined {
+  const cfg = resolveRemoteConfig(remote);
+  if (!cfg) return undefined;
+  return {
+    key: remoteProviderKey(cfg.model, cfg.dimensions, cfg.baseUrl),
+    dims: cfg.dimensions,
+  };
+}
+
+/**
+ * Accepts a server root, a `/v1` root, or a full endpoint URL, and
+ * returns the endpoint. Users paste all three (LM Studio's own UI shows
+ * the server root; other docs show the full path), and a 404 an hour
+ * into a rebuild is a bad way to find out which one was expected.
+ */
+export function resolveEndpoint(
+  baseUrl: string,
+  path: "embeddings" | "models",
+): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (new RegExp(`/${path}$`).test(trimmed)) return trimmed;
+  // Already versioned ("/v1", "/v2", …) — just append.
+  if (/\/v\d+$/.test(trimmed)) return `${trimmed}/${path}`;
+  // A full endpoint for the *other* path: swap the tail.
+  const other = path === "embeddings" ? "models" : "embeddings";
+  if (new RegExp(`/${other}$`).test(trimmed)) {
+    return trimmed.replace(new RegExp(`/${other}$`), `/${path}`);
+  }
+  return `${trimmed}/v1/${path}`;
+}
+
+/**
+ * The server a remote index belongs to, as one canonical string: the
+ * embeddings endpoint the config resolves to, with the host lowercased
+ * and a default port dropped (WHATWG URL does both). So
+ * `http://LocalHost:1234/`, `http://localhost:1234/v1` and
+ * `http://localhost:1234/v1/embeddings` are one server; `localhost` and
+ * `127.0.0.1` are two, because nothing short of resolving the name can
+ * say they are the same machine, and a spurious rebuild is the cheap
+ * side of that mistake.
+ */
+export function remoteEndpointIdentity(baseUrl: string): string {
+  const endpoint = resolveEndpoint(baseUrl, "embeddings");
+  try {
+    return new URL(endpoint).href;
+  } catch {
+    // Not a URL the provider could call either; keep it as typed so
+    // two different broken values still get two different keys.
+    return endpoint;
+  }
+}
+
+/**
+ * Store key of a remote index: a readable slug, a hash, and the width.
+ *
+ * The hash covers the server and the exact model id together. The id
+ * alone is not an identity: it is an alias the server chooses, and two
+ * servers can serve different weights under the same name (LM Studio's
+ * `text-embedding-…` names, an Ollama tag, a TEI deployment called
+ * `embed`). An index belongs to the pair, so pointing at another server
+ * builds another index, and pointing back finds the first one intact.
+ * The API key, timeouts, batch sizes and query instruction are not in
+ * it: they change how requests are made, not which vectors come back.
+ * The width is, so a server that changes its output width lands in a
+ * fresh directory instead of appending mismatched vectors (the store
+ * throws on a width mismatch).
+ *
+ * The slug is for a human reading the embeddings folder; it is lossy
+ * (case folded, punctuation collapsed, cut at 40), so it is decoration,
+ * never the identity.
+ */
+export function remoteProviderKey(
+  model: string,
+  dimensions: number,
+  baseUrl: string,
+): string {
   const slug =
     model
       .toLowerCase()
@@ -251,7 +323,10 @@ export function remoteProviderKey(model: string, dimensions: number): string {
       .replace(/^[-.]+|[-.]+$/g, "")
       .slice(0, 40)
       .replace(/[-.]+$/, "") || "model";
-  return `remote-${slug}-${fnv1a64Hex(model)}-${dimensions}`;
+  // A newline cannot occur in either half of a usable value, so the
+  // pair is unambiguous.
+  const identity = `${remoteEndpointIdentity(baseUrl)}\n${model}`;
+  return `remote-${slug}-${fnv1a64Hex(identity)}-${dimensions}`;
 }
 
 /**

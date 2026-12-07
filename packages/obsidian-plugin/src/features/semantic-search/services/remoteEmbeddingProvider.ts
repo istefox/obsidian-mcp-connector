@@ -49,7 +49,11 @@
 import http from "http";
 import https from "https";
 import { logger } from "$/shared/logger";
-import type { EmbeddingProvider, RemoteEmbeddingConfig } from "../types";
+import {
+  resolveEndpoint,
+  type EmbeddingProvider,
+  type RemoteEmbeddingConfig,
+} from "../types";
 
 export type HttpResponse = { status: number; text: string };
 
@@ -75,27 +79,9 @@ const AVAILABILITY_TTL_MS = 15_000;
 /** Reachability probe timeout — short: this gates a skip, not a result. */
 const AVAILABILITY_TIMEOUT_MS = 4_000;
 
-/**
- * Accepts a server root, a `/v1` root, or a full endpoint URL, and
- * returns the endpoint. Users paste all three (LM Studio's own UI shows
- * the server root; other docs show the full path), and a 404 an hour
- * into a rebuild is a bad way to find out which one was expected.
- */
-export function resolveEndpoint(
-  baseUrl: string,
-  path: "embeddings" | "models",
-): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
-  if (new RegExp(`/${path}$`).test(trimmed)) return trimmed;
-  // Already versioned ("/v1", "/v2", …) — just append.
-  if (/\/v\d+$/.test(trimmed)) return `${trimmed}/${path}`;
-  // A full endpoint for the *other* path: swap the tail.
-  const other = path === "embeddings" ? "models" : "embeddings";
-  if (new RegExp(`/${other}$`).test(trimmed)) {
-    return trimmed.replace(new RegExp(`/${other}$`), `/${path}`);
-  }
-  return `${trimmed}/v1/${path}`;
-}
+// Lives with the store key, which is derived from the endpoint it
+// resolves to; re-exported for the settings UI and existing callers.
+export { resolveEndpoint };
 
 /**
  * Whether a configured endpoint resolves to this machine by its name
