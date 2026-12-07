@@ -41,11 +41,26 @@ import {
   EMBEDDING_GEMMA_BACKEND,
 } from "./embeddingGemmaProvider";
 import { createMultilingualE5Provider } from "./multilingualE5Provider";
+import {
+  createRemoteEmbeddingProvider,
+  probeRemoteDimensions,
+  type RemoteProviderDeps,
+} from "./remoteEmbeddingProvider";
+import {
+  mergeRemoteSettings,
+  remoteProviderKey,
+  resolveRemoteConfig,
+  type EmbeddingProvider,
+  type RemoteEmbeddingConfig,
+  type RemoteEmbeddingSettings,
+  type SemanticSearchSettings,
+} from "../types";
 import { detectNonAsciiRatio } from "./langDetect";
 import type { VaultAdapter } from "./store";
 import { FORMAT_VERSION, SEGMENT_COUNT } from "./store";
 import {
   createLiveIndexer,
+  EmbeddingProviderUnavailableError,
   createLowPowerIndexer,
   type SemanticIndexer,
   type VaultLike,
@@ -78,7 +93,14 @@ const START_RETRY_CAP_MS = 10 * 60_000;
 
 export async function wireSemanticSearch(
   plugin: McpToolsPlugin,
-  { now = Date.now }: { now?: () => number } = {},
+  {
+    now = Date.now,
+    remoteHttp = {},
+  }: {
+    now?: () => number;
+    /** The remote provider's transport. Tests put a fake server here. */
+    remoteHttp?: RemoteProviderDeps;
+  } = {},
 ): Promise<SemanticSearchState | undefined> {
   const ssAdapter: VaultAdapter = {
     exists: (p) => plugin.app.vault.adapter.exists(p),
@@ -186,8 +208,135 @@ export async function wireSemanticSearch(
   // session. Stores init lazily on first indexer/search use.
   const embeddingsBaseDir = `${pluginDir}/embeddings`;
   const registry = createEmbeddingStoreRegistry(ssAdapter, embeddingsBaseDir);
+
+  // Construction-time read: toggling `unloadModelWhenIdle` takes effect
+  // at the next plugin reload (the settings UI says so). The same read
+  // supplies the remote block, which has to be resolved *before* the
+  // stale-store probe so the remote store is probed in the same pass.
+  const semanticPrefs = ((await new SettingsStore(plugin).readSlice(
+    "semanticSearch",
+  )) ?? {}) as {
+    unloadModelWhenIdle?: boolean;
+    provider?: string;
+    remote?: RemoteEmbeddingSettings;
+  };
+
+  // Every non-native embedding provider, keyed by store directory. The
+  // two bundled DLC models are added below once their downloaders
+  // exist; the remote one is added (and replaced) by `installRemote`.
+  // One mutable object rather than a fresh literal because the chooser,
+  // the DLC indexer builder and the rebuild hook all close over it and
+  // must see a re-pointed remote server without being rebuilt.
+  const embeddingProviders: Record<string, EmbeddingProvider> = {};
+
+  // Mutable across the plugin's lifetime: `configureRemote` (below)
+  // rewrites it when the user re-points the server, and the chooser
+  // reads the key back through a closure so the swap needs no reload.
+  // A holder object rather than two `let`s so TypeScript stops
+  // narrowing them to `null` for the rest of the function.
+  const active: { key: string | null; provider: EmbeddingProvider | null } = {
+    key: null,
+    provider: null,
+  };
+  /** `active` as a sweep argument, for the store-scanning helpers. */
+  const activeRemoteStores = (): ExtraStore[] =>
+    active.key && active.provider
+      ? [{ key: active.key, dims: active.provider.dimensions }]
+      : [];
+
+  // The current config for each remote key this session has used. A
+  // key is model + width, so the settings that can change under one key
+  // are the ones that do not change the vectors: the server address,
+  // the API key, timeouts and batch sizes, the query instruction.
+  const remoteConfigs = new Map<string, RemoteEmbeddingConfig>();
+
+  /** What the settings banner says when a build found its provider gone. */
+  const unavailableMessage = (providerKey: string): string => {
+    const remote = remoteConfigs.get(providerKey);
+    return remote
+      ? `Could not reach the embedding server at ${remote.baseUrl}. Start it, then retry.`
+      : `The ${providerKey} model is not available. Retry once it is.`;
+  };
+
+  const installRemote = (
+    remote: RemoteEmbeddingSettings | undefined,
+  ): string | null => {
+    const cfg = resolveRemoteConfig(remote);
+    if (!cfg) {
+      active.key = null;
+      active.provider = null;
+      return null;
+    }
+    const key = remoteProviderKey(cfg.model, cfg.dimensions, cfg.baseUrl);
+    remoteConfigs.set(key, cfg);
+    // One provider per key for the session, created on first use and
+    // never replaced. Indexers and the chooser capture the provider
+    // object, so replacing it would leave an indexer that already exists
+    // posting to the previous server with the previous key. The provider
+    // reads `remoteConfigs` on every call instead, and the new settings
+    // reach every holder at their next request.
+    let provider = embeddingProviders[key];
+    if (!provider) {
+      provider = createRemoteEmbeddingProvider(
+        key,
+        () => remoteConfigs.get(key) ?? cfg,
+        remoteHttp,
+      );
+      embeddingProviders[key] = provider;
+    }
+    active.provider = provider;
+    active.key = key;
+    return key;
+  };
+
+  // Width discovery at load. Only when the user has actually selected
+  // the remote provider and no width is cached — this is a network call
+  // on the startup path, so it is short-timeout, best-effort, and never
+  // fatal: a server that is not up yet leaves the chooser on native and
+  // the settings UI explains why.
+  if (semanticPrefs.provider === "remote") {
+    const merged = mergeRemoteSettings(semanticPrefs.remote);
+    if (merged.baseUrl && merged.model && merged.dimensions <= 0) {
+      try {
+        const dimensions = await probeRemoteDimensions(merged, {
+          timeoutMs: 8_000,
+          post: remoteHttp.post,
+        });
+        // Cache it so subsequent loads cost nothing, and so the store
+        // key is stable across restarts of the inference server.
+        await new SettingsStore(plugin).updateSlice(
+          "semanticSearch",
+          (current) => ({
+            ...(current as object),
+            remote: { ...(semanticPrefs.remote ?? {}), dimensions },
+          }),
+        );
+        semanticPrefs.remote = { ...(semanticPrefs.remote ?? {}), dimensions };
+        logger.info("semantic-search: remote embedding width detected", {
+          model: merged.model,
+          dimensions,
+        });
+      } catch (err) {
+        logger.warn(
+          "semantic-search: could not reach the remote embedding server at load",
+          {
+            baseUrl: merged.baseUrl,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+      }
+    }
+  }
+
+  installRemote(semanticPrefs.remote);
+
   const { staleKeys: staleProviderKeys, probedCounts } =
-    await probeAndWipeStaleStores(registry, ssAdapter, embeddingsBaseDir);
+    await probeAndWipeStaleStores(
+      registry,
+      ssAdapter,
+      embeddingsBaseDir,
+      activeRemoteStores(),
+    );
 
   if (staleProviderKeys.length > 0) {
     const wipedCount = staleProviderKeys.length;
@@ -217,11 +366,6 @@ export async function wireSemanticSearch(
   const nativeDownloader = createModelDownloader({
     innerFactory: pipelineFactory,
   });
-  // Construction-time read: toggling the setting takes effect at
-  // the next plugin reload (the settings UI says so).
-  const semanticPrefs = ((await new SettingsStore(plugin).readSlice(
-    "semanticSearch",
-  )) ?? {}) as { unloadModelWhenIdle?: boolean };
   const embedder = createEmbedder({
     pipelineFactory: nativeDownloader.factory,
     maxInputTokens: NATIVE_MAX_INPUT_TOKENS,
@@ -251,10 +395,8 @@ export async function wireSemanticSearch(
   });
   const e5Provider = createMultilingualE5Provider(e5Downloader.factory);
 
-  const embeddingProviders = {
-    "embedding-gemma-300m": gemmaProvider,
-    "multilingual-e5-base": e5Provider,
-  };
+  embeddingProviders["embedding-gemma-300m"] = gemmaProvider;
+  embeddingProviders["multilingual-e5-base"] = e5Provider;
 
   const semanticResult = await semanticSearchSetup(plugin, {
     factoryDeps: {
@@ -264,6 +406,7 @@ export async function wireSemanticSearch(
       excerptResolver: ssExcerpt,
       registry,
       embeddingProviders,
+      getRemoteProviderKey: () => active.key,
     },
   });
 
@@ -382,7 +525,10 @@ export async function wireSemanticSearch(
           if (
             ratio > 0.3 &&
             state.settings.provider !== "embedding-gemma" &&
-            state.settings.provider !== "multilingual-e5-base"
+            state.settings.provider !== "multilingual-e5-base" &&
+            // Already a model of the user's choosing, and in practice
+            // a multilingual one: the suggestion would point backwards.
+            state.settings.provider !== "remote"
           ) {
             state.autoSuggestProvider = "embedding-gemma-300m";
           }
@@ -396,12 +542,27 @@ export async function wireSemanticSearch(
     // registry providerKey. Declared once here and reused by both the
     // auto-subscribe block below and the post-migration auto-rebuild
     // trigger further down.
-    const settingToRegistryKey: Partial<Record<string, ProviderKey>> = {
-      native: "native-minilm-l6-v2",
-      auto: "native-minilm-l6-v2",
-      "embedding-gemma": "embedding-gemma-300m",
-      "multilingual-e5-base": "multilingual-e5-base",
-      // "smart-connections" has no local store — no rebuild needed.
+    //
+    // A function rather than a literal because "remote" resolves to a
+    // key derived from the live remote config, which can change while
+    // the plugin is loaded.
+    const settingToRegistryKey = (
+      setting: string,
+    ): ProviderKey | string | undefined => {
+      switch (setting) {
+        case "native":
+        case "auto":
+          return "native-minilm-l6-v2";
+        case "embedding-gemma":
+          return "embedding-gemma-300m";
+        case "multilingual-e5-base":
+          return "multilingual-e5-base";
+        case "remote":
+          return active.key ?? undefined;
+        // "smart-connections" has no local store — no rebuild needed.
+        default:
+          return undefined;
+      }
     };
 
     // Persistent DLC indexers — created on first rebuild or at
@@ -412,9 +573,7 @@ export async function wireSemanticSearch(
 
     // Helper: build a fresh DLC indexer for a providerKey. Pure
     // construction — does not start / subscribe. Caller decides.
-    const buildDlcIndexer = (
-      providerKey: keyof typeof embeddingProviders,
-    ): SemanticIndexer | null => {
+    const buildDlcIndexer = (providerKey: string): SemanticIndexer | null => {
       const ep = embeddingProviders[providerKey];
       if (!ep) return null;
       const dlcStore = registry.storeFor(providerKey, ep.dimensions);
@@ -451,15 +610,14 @@ export async function wireSemanticSearch(
       if (closed || _rebuildingProviders.has(providerKey)) return;
       _rebuildingProviders.add(providerKey);
       _rebuildErrors.delete(providerKey);
-      const epKey = providerKey as keyof typeof embeddingProviders;
-      const ep = embeddingProviders[epKey];
+      const ep = embeddingProviders[providerKey];
       if (!ep) {
         _rebuildingProviders.delete(providerKey);
         return;
       }
 
       const existing = state.dlcIndexers?.get(providerKey);
-      const dlcIndexer = existing ?? buildDlcIndexer(epKey);
+      const dlcIndexer = existing ?? buildDlcIndexer(providerKey);
       if (!dlcIndexer) {
         _rebuildingProviders.delete(providerKey);
         return;
@@ -468,15 +626,25 @@ export async function wireSemanticSearch(
         state.dlcIndexers?.set(providerKey, dlcIndexer);
       }
 
-      const work = existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      // `requireProvider`: this build ends in `markReady`, so a provider
+      // that is not there (a remote server that is not running) has to
+      // fail it. Skipping quietly, as a session start does, would mark
+      // an empty store ready and swap search onto it.
+      const work = existing
+        ? dlcIndexer.rebuildAll({ requireProvider: true })
+        : dlcIndexer.start({ requireProvider: true });
 
       work
         .then(() => {
           // A rebuild that stop() cut short returns as if it had finished.
-          // Only teardown stops a DLC indexer, so a closed wiring means the
-          // index is partial: leave it unready and the banner up, and touch
-          // nothing that teardown is closing. The next session finishes it.
-          if (closed) return;
+          // Two things stop a DLC indexer: teardown, and retiring a remote
+          // indexer whose server or model is no longer selected. Either
+          // way the index is partial: leave it unready, and touch nothing
+          // that teardown is closing. A retired one is no longer this
+          // key's indexer; switching back builds the rest.
+          if (closed || state.dlcIndexers?.get(providerKey) !== dlcIndexer) {
+            return;
+          }
           const completion = (async () => {
             const dlcStore = registry.storeFor(providerKey, ep.dimensions);
             await dlcStore.flush();
@@ -498,7 +666,12 @@ export async function wireSemanticSearch(
           });
         })
         .catch((err) => {
-          const message = err instanceof Error ? err.message : String(err);
+          const message =
+            err instanceof EmbeddingProviderUnavailableError
+              ? unavailableMessage(providerKey)
+              : err instanceof Error
+                ? err.message
+                : String(err);
           _rebuildErrors.set(providerKey, message);
           logger.error("semantic-search: DLC rebuild failed", {
             providerKey,
@@ -517,9 +690,7 @@ export async function wireSemanticSearch(
     // build left partial is completed. Deferred to onLayoutReady to
     // match the same vault-scan-ready guarantee as the migration
     // auto-trigger below.
-    const _autoSubscribeDlc = (
-      providerKey: keyof typeof embeddingProviders,
-    ): void => {
+    const _autoSubscribeDlc = (providerKey: string): void => {
       if (state.dlcIndexers?.has(providerKey)) return;
       const dlcIndexer = buildDlcIndexer(providerKey);
       if (!dlcIndexer) return;
@@ -538,13 +709,14 @@ export async function wireSemanticSearch(
     for (const key of [
       "embedding-gemma-300m",
       "multilingual-e5-base",
-    ] as const) {
+      ...(active.key ? [active.key] : []),
+    ]) {
       // Auto-subscribe only when the provider is currently active AND
       // its store is ready (probe pass found a current store with
       // records). Inactive providers stay dormant — the user can
       // switch into them, which routes through startRebuildFor and
       // lazily starts the indexer at that point.
-      const isActive = settingToRegistryKey[state.settings.provider] === key;
+      const isActive = settingToRegistryKey(state.settings.provider) === key;
       if (isActive && registry.isReady(key)) {
         _autoSubscribeDlc(key);
       }
@@ -556,7 +728,7 @@ export async function wireSemanticSearch(
     // during onload() — Obsidian's vault scan is still in flight.
     // Firing earlier silently produces a 0-chunk rebuild and the .then()
     // flush writes an empty store.
-    const activeRegistryKey = settingToRegistryKey[state.settings.provider];
+    const activeRegistryKey = settingToRegistryKey(state.settings.provider);
     if (activeRegistryKey && staleProviderKeys.includes(activeRegistryKey)) {
       plugin.app.workspace.onLayoutReady(() => {
         if (activeRegistryKey === "native-minilm-l6-v2") {
@@ -576,7 +748,85 @@ export async function wireSemanticSearch(
       // also what brings the vault-wide policy — the one the indexer
       // reads — up to date for every file indexed from here on.
       const policy = await policyProvider.refresh();
-      return purgeExcludedFromStores(registry, policy);
+      return purgeExcludedFromStores(registry, policy, activeRemoteStores());
+    };
+
+    /**
+     * Re-point the remote provider from a freshly saved settings block.
+     *
+     * The settings UI calls this before `applySettings`, so by the time
+     * the chooser runs, `getRemoteProviderKey()` already returns the new
+     * key and `embeddingProviders` already holds the matching instance.
+     * Without it, configuring a server would need an Obsidian reload
+     * before search could use it.
+     *
+     * An unchanged key (a new server address, API key, timeout or
+     * instruction) reaches an indexer that already exists through the
+     * provider's config source, at its next request. A changed model or
+     * width produces a different key, so the old store stays on disk
+     * untouched and the new one starts empty — `applySettings` then sees
+     * an unready store and starts its build rather than searching a
+     * store that does not exist yet.
+     */
+    state.configureRemote = (next: SemanticSearchSettings): string | null =>
+      installRemote(next.remote);
+
+    /**
+     * Make `keep` the only remote index with a live indexer. `keep` is
+     * the remote index now selected, or `null` when the provider is not
+     * "remote" at all. Called by `applySettings` on every save.
+     *
+     * Every other remote indexer is stopped. A remote indexer sends each
+     * edited note to its server; once the user points the provider at
+     * another server or model, or away from remote, that server may be
+     * one they meant to stop using, and its index is not the one being
+     * searched. Its store stays on disk with its ready mark, and a build
+     * it had in flight is cut short and left unready.
+     *
+     * If `keep` is ready but has no indexer — a switch back to a server
+     * or model used earlier this session — one is started. Its
+     * session-start pass picks up what changed while it was stopped. An
+     * index that is not ready is left to `startRebuildFor`, which
+     * `applySettings` calls next.
+     */
+    const _retiring = new Set<Promise<void>>();
+    state.syncRemoteIndexers = async (keep: string | null): Promise<void> => {
+      const stops: Promise<void>[] = [];
+      for (const [providerKey, dlcIndexer] of [...(state.dlcIndexers ?? [])]) {
+        if (providerKey === keep || !remoteConfigs.has(providerKey)) continue;
+        state.dlcIndexers?.delete(providerKey);
+        const stop = dlcIndexer.stop().catch((err) => {
+          logger.warn("semantic-search: remote indexer stop failed", {
+            providerKey,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+        _retiring.add(stop);
+        void stop.finally(() => _retiring.delete(stop));
+        stops.push(stop);
+        logger.info("semantic-search: stopped inactive remote indexer", {
+          providerKey,
+        });
+      }
+      await Promise.all(stops);
+      if (
+        keep &&
+        !closed &&
+        registry.isReady(keep) &&
+        !state.dlcIndexers?.has(keep) &&
+        !_rebuildingProviders.has(keep)
+      ) {
+        const dlcIndexer = buildDlcIndexer(keep);
+        if (dlcIndexer) {
+          state.dlcIndexers?.set(keep, dlcIndexer);
+          dlcIndexer.start().catch((err) => {
+            logger.error("semantic-search: remote indexer start failed", {
+              providerKey: keep,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      }
     };
 
     state.teardown = async () => {
@@ -608,6 +858,9 @@ export async function wireSemanticSearch(
         }
         state.dlcIndexers.clear();
       }
+      // Indexers retired just before teardown are out of the map but may
+      // still be draining to their stores.
+      await Promise.allSettled([..._retiring]);
       // A rebuild that stop() cut short takes the closed path at once. One
       // that had already finished may be mid-flush, and closing the registry
       // under it would let it write after teardown. Nothing here holds it
@@ -649,12 +902,27 @@ export async function wireSemanticSearch(
   return undefined;
 }
 
-/** Vector dimensions per provider key. */
+/** Vector dimensions per bundled provider key. */
 const PROVIDER_DIMS = {
   "native-minilm-l6-v2": 384,
   "embedding-gemma-300m": 768,
   "multilingual-e5-base": 768,
 } as const satisfies Record<ProviderKey, number>;
+
+/**
+ * A store to sweep that is not one of the compile-time-known providers
+ * — today that means the configured remote model, whose key and width
+ * are only known at runtime.
+ */
+export type ExtraStore = { key: string; dims: number };
+
+/** Bundled providers plus whatever runtime stores the caller names. */
+function storesToSweep(extra: readonly ExtraStore[]): ExtraStore[] {
+  return [
+    ...ALL_PROVIDER_KEYS.map((key) => ({ key, dims: PROVIDER_DIMS[key] })),
+    ...extra,
+  ];
+}
 
 /**
  * Drop every embedding under a hidden folder, across every provider
@@ -674,11 +942,12 @@ const PROVIDER_DIMS = {
 export async function purgeExcludedFromStores(
   registry: EmbeddingStoreRegistry,
   policy: PathPolicy,
+  extra: readonly ExtraStore[] = [],
 ): Promise<number> {
   if (policy.isEmpty) return 0;
   let removed = 0;
-  for (const key of ALL_PROVIDER_KEYS) {
-    const store = registry.storeFor(key, PROVIDER_DIMS[key]);
+  for (const { key, dims } of storesToSweep(extra)) {
+    const store = registry.storeFor(key, dims);
     // Skip a store that is empty in memory AND absent on disk: probing
     // is a sidecar read, while initializing would pull the whole bin of
     // a provider this vault may never have used.
@@ -701,14 +970,15 @@ export async function probeAndWipeStaleStores(
   registry: EmbeddingStoreRegistry,
   adapter: VaultAdapter,
   baseDir: string,
+  extra: readonly ExtraStore[] = [],
 ): Promise<{
-  staleKeys: ProviderKey[];
-  probedCounts: Partial<Record<ProviderKey, number>>;
+  staleKeys: string[];
+  probedCounts: Partial<Record<string, number>>;
 }> {
-  const staleKeys: ProviderKey[] = [];
-  const probedCounts: Partial<Record<ProviderKey, number>> = {};
-  for (const key of ALL_PROVIDER_KEYS) {
-    const probed = await registry.storeFor(key, PROVIDER_DIMS[key]).probe();
+  const staleKeys: string[] = [];
+  const probedCounts: Partial<Record<string, number>> = {};
+  for (const { key, dims } of storesToSweep(extra)) {
+    const probed = await registry.storeFor(key, dims).probe();
     if (!probed) continue;
     // Older layout, or vectors an earlier build of this provider made.
     if (

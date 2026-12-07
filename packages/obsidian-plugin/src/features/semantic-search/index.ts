@@ -6,6 +6,7 @@ import {
 import { SettingsStore } from "$/shared/settingsStore";
 import {
   DEFAULT_SEMANTIC_SETTINGS,
+  remoteStoreFor,
   semanticSearchSettingsSchema,
   type SemanticSearchSettings,
 } from "./types";
@@ -213,6 +214,27 @@ export type SemanticSearchState = {
    * Wired by production setup; absent in tests and early lifecycle.
    */
   purgeExcludedFolders?: (() => Promise<number>) | null;
+  /**
+   * Point the remote embedding provider at a settings block and register
+   * it under its store key (server + model + width), returning that key
+   * — or null when the block is incomplete.
+   *
+   * Called by the settings UI immediately before `applySettings` so a
+   * newly-configured or re-pointed server is live without an Obsidian
+   * reload. Wired by production setup; absent in tests and in the early
+   * lifecycle, where the chooser simply falls back to native.
+   */
+  configureRemote?:
+    | ((settings: SemanticSearchSettings) => string | null)
+    | null;
+  /**
+   * Leave `keep` (`null`: none) the only remote index with a live
+   * indexer: stop the others, so a server or model the user switched
+   * away from receives no more notes, and resume `keep`'s indexer if its
+   * index is ready but stopped. Called by `applySettings`; wired by
+   * production setup.
+   */
+  syncRemoteIndexers?: ((keep: string | null) => Promise<void>) | null;
   teardown: () => Promise<void>;
 };
 
@@ -304,6 +326,7 @@ export async function setup(
       registry: null,
       pendingProvider: null,
       autoSuggestProvider: null,
+      configureRemote: null, // production wiring overrides this
       startIndexerIfNeeded: undefined, // production wiring overrides this
       teardown: async () => {
         // production wiring overrides this to flush+close the
@@ -347,6 +370,25 @@ const DOWNLOADABLE_PROVIDER_KEYS: Partial<Record<string, string>> = {
 };
 
 /**
+ * The store key a provider setting needs built before it can serve
+ * results, or undefined when the setting is immediately swappable
+ * (native, auto, smart-connections).
+ *
+ * "remote" is computed rather than looked up: its key encodes the model
+ * and width, so pointing the server at a different model is a different
+ * store and needs its own build — exactly like switching between the
+ * two bundled DLC models.
+ */
+export function pendingStoreKeyFor(
+  settings: SemanticSearchSettings,
+): string | undefined {
+  if (settings.provider === "remote") {
+    return remoteStoreFor(settings.remote)?.key;
+  }
+  return DOWNLOADABLE_PROVIDER_KEYS[settings.provider];
+}
+
+/**
  * Persist a new SemanticSearchSettings value and swap the live
  * provider via the chooser closure when one is available.
  *
@@ -371,7 +413,13 @@ export async function applySettings(
   );
   state.settings = next;
 
-  const pendingKey = DOWNLOADABLE_PROVIDER_KEYS[next.provider];
+  const pendingKey = pendingStoreKeyFor(next);
+  // Only the selected remote index keeps a live indexer: a remote
+  // indexer posts every edited note to its server, and after a switch of
+  // server, model or provider that server is not the one chosen any more.
+  await state.syncRemoteIndexers?.(
+    next.provider === "remote" ? (pendingKey ?? null) : null,
+  );
   if (pendingKey && state.registry && !state.registry.isReady(pendingKey)) {
     // Store not yet built — surface the rebuild banner, keep old provider,
     // and start the download + index build right away (#655): picking
