@@ -9,6 +9,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 
 - **Optional "Full speed while rebuilding in the background" setting.** When the Obsidian window is hidden or covered, macOS moves its busy threads to the efficiency cores and an embedding rebuild runs about three times slower. With this option on (Settings, Semantic Search; off by default), the plugin switches Chromium's background throttling off while a rebuild runs and switches it back on when the rebuild finishes, fails, is stopped or the plugin unloads. Off keeps today's behaviour exactly. It applies to the next rebuild, needs no reload, and does nothing where Electron's `remote` is not available (mobile). Throttling is restored at the end of the rebuild, but a window that is already hidden is only demoted again the next time it is hidden
 
+### Internal
+
+- **Regression tests for HTTP response framing.** #693 reports 200 responses that carry `Transfer-Encoding: chunked` with a body that is not chunk-framed. New tests read every response shape as raw socket bytes, directly and through the broker, and fail unless it is framed one valid way: legacy `initialize`, `tools/list` and the SSE `activate_tool` reply, modern `server/discover`, and the protocol-version 400s. A strict Node `http.request` client must also complete each one. They pass on this release: the defect has not been reproduced here, so this guards the framing and does not change it (#693)
+
 ## [3.4.0] — 2026-12-04
 
 ### Changed
