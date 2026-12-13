@@ -890,7 +890,7 @@ describe("live indexer", () => {
         cRelease.open();
         await pass;
         const end = Date.now() + 2000;
-        while (!store.recordsFor("b.md").length && Date.now() < end) {
+        while (!store.hasRecords("b.md") && Date.now() < end) {
           await new Promise((r) => setTimeout(r, 5));
         }
         await indexer.flush();
