@@ -12,13 +12,13 @@
  *
  * Every path is covered: legacy `initialize` and `tools/list` (JSON), the
  * legacy SSE response (`activate_tool`), modern `server/discover`, the
- * protocol-version 400s, and the same legacy requests through the broker.
+ * protocol-version 400s, and the same requests through the broker.
  * A Node `http.request` client, which rejects a malformed chunk, must also
  * complete each one.
  *
  * Scope: these run the real server code under Bun's `node:http`. Obsidian
- * runs it under Electron's Node; the bytes there were checked by hand for
- * #693 (see the PR), not here.
+ * runs it under Electron's Node, which these tests do not cover; an
+ * authenticated request in Electron was not checked for #693.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fsp from "fs/promises";
@@ -239,7 +239,7 @@ const LEGACY_CASES: Case[] = [
   },
 ];
 
-const DIRECT_ONLY_CASES: Case[] = [
+const MODERN_AND_ERROR_CASES: Case[] = [
   {
     name: "modern server/discover",
     body: {
@@ -308,10 +308,20 @@ function assertCase(res: RawResponse, c: Case): void {
   expect(res.status).toBe(c.status);
   expect(res.headers["content-type"]).toStartWith(c.contentType);
   expect(res.body).toContain(c.expect);
+  if (c.contentType === "application/json") {
+    // A JSON response is one complete message: it always carries its
+    // length and is never chunked (frameJsonResponses). Modern
+    // `server/discover` and the SDK's 400 went out chunked before it.
+    expect(res.headers["transfer-encoding"]).toBeUndefined();
+    expect(res.headers["content-length"]).toBeDefined();
+  } else {
+    // SSE must keep streaming, so it stays chunked.
+    expect(res.headers["transfer-encoding"]).toBe("chunked");
+  }
 }
 
 describe("direct transport: every response is validly framed (#693)", () => {
-  for (const c of [...LEGACY_CASES, ...DIRECT_ONLY_CASES]) {
+  for (const c of [...LEGACY_CASES, ...MODERN_AND_ERROR_CASES]) {
     test(`${c.name}: raw bytes`, async () => {
       const raw = await rawPost(
         server.port,
@@ -405,7 +415,7 @@ describe("broker route: forwarded responses stay validly framed (#693)", () => {
   });
 
   const routePath = `/v1/${routeId}/mcp`;
-  for (const c of LEGACY_CASES) {
+  for (const c of [...LEGACY_CASES, ...MODERN_AND_ERROR_CASES]) {
     test(`${c.name}: raw bytes`, async () => {
       const raw = await rawPost(
         broker.port,
