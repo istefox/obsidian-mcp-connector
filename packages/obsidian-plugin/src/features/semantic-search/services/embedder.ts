@@ -25,7 +25,7 @@
  * model download, no WASM, no sharp transitive resolution.
  */
 
-const DEFAULT_MODEL = "Xenova/all-MiniLM-L6-v2";
+export const DEFAULT_MODEL = "Xenova/all-MiniLM-L6-v2";
 const DEFAULT_CACHE_SIZE = 32;
 const DEFAULT_IDLE_MS = 60_000;
 // Max texts per pipeline call in embedBatch. The tokenizer pads to the
@@ -67,6 +67,13 @@ export type PipelineFn = ((
    * means one: Transformers.js on the main thread (ADR-0036).
    */
   concurrency?: () => number;
+  /**
+   * Set by the embedding worker pipeline: how many calls it has answered
+   * on the main thread after giving up on its workers. `acceptsPriority`
+   * stays set through that takeover, so it says nothing about where a
+   * call ran (the vector probe, #680, reads this instead).
+   */
+  mainThreadCalls?: () => number;
   /**
    * Set by a pipeline that runs in an embedding worker: the same call,
    * reading the model's `sentence_embedding` output over there
