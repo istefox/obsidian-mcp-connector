@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   isIndexableFile,
   probeAndWipeStaleStores,
+  rebuildPendingPath,
   staleStoresNotice,
   purgeExcludedFromStores,
   wireSemanticSearch,
@@ -267,7 +268,11 @@ describe("staleStoresNotice", () => {
 
   test("a layout upgrade keeps the generic sentence", () => {
     expect(
-      staleStoresNotice(["native-minilm-l6-v2", "embedding-gemma-300m"], []),
+      staleStoresNotice(
+        ["native-minilm-l6-v2", "embedding-gemma-300m"],
+        [],
+        "embedding-gemma-300m",
+      ),
     ).toBe(
       "MCP Tools: Semantic search index format upgraded (2 providers migrated). Rebuilding automatically.",
     );
@@ -275,7 +280,11 @@ describe("staleStoresNotice", () => {
 
   test("E5 discarded for its vectors gets its own sentence, and no count", () => {
     expect(
-      staleStoresNotice(["multilingual-e5-base"], ["multilingual-e5-base"]),
+      staleStoresNotice(
+        ["multilingual-e5-base"],
+        ["multilingual-e5-base"],
+        "multilingual-e5-base",
+      ),
     ).toBe(`MCP Tools: ${E5_SENTENCE}`);
   });
 
@@ -284,15 +293,32 @@ describe("staleStoresNotice", () => {
       staleStoresNotice(
         ["native-minilm-l6-v2", "multilingual-e5-base"],
         ["multilingual-e5-base"],
+        "multilingual-e5-base",
       ),
     ).toBe(
-      `MCP Tools: Semantic search index format upgraded (1 provider migrated). Rebuilding automatically. ${E5_SENTENCE}`,
+      `MCP Tools: Semantic search index format upgraded (1 provider migrated). An index is rebuilt when its provider is selected. ${E5_SENTENCE}`,
+    );
+  });
+
+  test("only the selected provider's store is promised a rebuild (#680)", () => {
+    expect(
+      staleStoresNotice(
+        ["embedding-gemma-300m", "multilingual-e5-base"],
+        ["multilingual-e5-base"],
+        "native-minilm-l6-v2",
+      ),
+    ).toBe(
+      "MCP Tools: Semantic search index format upgraded (1 provider migrated). An index is rebuilt when its provider is selected. The Multilingual E5 index was discarded: on some GPUs its vectors were wrong. It is rebuilt when Multilingual E5 is selected again, on the CPU, which can take hours on a large vault.",
     );
   });
 
   test("another provider's outdated vectors do not borrow the E5 sentence", () => {
     expect(
-      staleStoresNotice(["embedding-gemma-300m"], ["embedding-gemma-300m"]),
+      staleStoresNotice(
+        ["embedding-gemma-300m"],
+        ["embedding-gemma-300m"],
+        "embedding-gemma-300m",
+      ),
     ).toBe(
       "MCP Tools: Semantic search index format upgraded (1 provider migrated). Rebuilding automatically.",
     );
@@ -1139,6 +1165,62 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
       expect(swaps).toEqual([]);
       expect(state.pendingProvider).toBe(DLC_KEY);
       expect(state.provider).toBe(providerBefore);
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a discarded index whose rebuild never started is rebuilt on the next start (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    // Vectors from before the WASM pin: discarded at the first start.
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    h.holdLayout();
+    const first = (await wireSemanticSearch(h.plugin))!;
+    expect(h.mem.files.has(`${BASE}/${E5}/embeddings.meta.json`)).toBe(false);
+    // Obsidian closes before the layout is ready: the rebuild never ran.
+    await first.teardown();
+
+    h.holdLayout();
+    const second = (await wireSemanticSearch(h.plugin))!;
+    try {
+      const started: string[] = [];
+      second.startRebuildFor = (key: string) => {
+        started.push(key);
+      };
+      // Queued already: a search says "building", not "click Rebuild".
+      expect(second.isRebuildingFor?.(E5)).toBe(true);
+      h.ready();
+      await turn();
+      expect(started).toEqual([E5]);
+    } finally {
+      await second.teardown();
+    }
+  });
+
+  test("the rebuild intent is cleared once that rebuild has finished (#680)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A");
+    seedStore(h.mem, DLC_KEY, FORMAT_VERSION - 1, 4);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const first = (await wireSemanticSearch(h.plugin))!;
+      expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(true);
+      h.ready();
+      await until(() => first.registry!.isReady(DLC_KEY));
+      expect(first.registry!.isReady(DLC_KEY)).toBe(true);
+      expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(false);
+      await first.teardown();
+
+      // Nothing left to resume: the next start does not rebuild again.
+      h.holdLayout();
+      const second = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(second.isRebuildingFor?.(DLC_KEY)).toBe(false);
+      } finally {
+        await second.teardown();
+      }
     } finally {
       model.restore();
     }
