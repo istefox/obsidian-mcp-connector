@@ -103,6 +103,8 @@ export type StartOpts = {
    * for a provider whose store survived from a prior session.
    */
   initialRebuild?: boolean;
+  /** Passed to the initial rebuild. See {@link RebuildOpts.requireProvider}. */
+  requireProvider?: boolean;
 };
 
 export type RebuildOpts = {
@@ -114,7 +116,25 @@ export type RebuildOpts = {
    * whole vault.
    */
   force?: boolean;
+  /**
+   * What an unavailable provider means. `false` (default): skip this
+   * pass quietly — right for a session start or a periodic cycle, where
+   * the next pass will try again. `true`: throw
+   * {@link EmbeddingProviderUnavailableError} — right for a build
+   * someone is waiting on, whose caller marks the store ready when the
+   * call returns. A skipped pass returning normally would let that
+   * caller mark an empty store ready.
+   */
+  requireProvider?: boolean;
 };
+
+/** A rebuild that required its provider found it unavailable. */
+export class EmbeddingProviderUnavailableError extends Error {
+  constructor(readonly providerKey: string) {
+    super(`embedding provider ${providerKey} is not available`);
+    this.name = "EmbeddingProviderUnavailableError";
+  }
+}
 
 export interface SemanticIndexer {
   start(opts?: StartOpts): Promise<void>;
@@ -339,7 +359,10 @@ class LiveIndexerImpl implements SemanticIndexer {
     if (opts.initialRebuild !== false) {
       // Session start is not a user-requested rebuild: unchanged files
       // (persisted mtime matches, records present) are skipped.
-      await this.rebuildAll({ force: false });
+      await this.rebuildAll({
+        force: false,
+        requireProvider: opts.requireProvider,
+      });
     }
   }
 
@@ -383,6 +406,11 @@ class LiveIndexerImpl implements SemanticIndexer {
     const force = opts.force ?? true;
     const epoch = this.epoch;
     if (!(await this.opts.embedder.isAvailable())) {
+      if (opts.requireProvider) {
+        throw new EmbeddingProviderUnavailableError(
+          this.opts.embedder.providerKey,
+        );
+      }
       logger.warn(
         "live indexer: embedding provider not available, skipping rebuild",
       );
@@ -669,6 +697,11 @@ class LowPowerIndexerImpl implements SemanticIndexer {
   async rebuildAll(opts: RebuildOpts = {}): Promise<void> {
     const force = opts.force ?? true;
     if (!(await this.opts.embedder.isAvailable())) {
+      if (opts.requireProvider) {
+        throw new EmbeddingProviderUnavailableError(
+          this.opts.embedder.providerKey,
+        );
+      }
       logger.warn(
         "low-power indexer: embedding provider not available, skipping rebuild",
       );

@@ -2,6 +2,7 @@ import { describe, expect, test, beforeEach } from "bun:test";
 import {
   createLiveIndexer,
   createLowPowerIndexer,
+  EmbeddingProviderUnavailableError,
   type VaultEvent,
   type VaultLike,
 } from "./indexer";
@@ -647,6 +648,49 @@ describe("live indexer", () => {
     expect(store.size()).toBe(0);
   });
 
+  test("a build that requires its provider throws instead of returning as if it had finished", async () => {
+    const { vault } = makeVault({ "a.md": "content" });
+    let up = false;
+    const embeds: string[] = [];
+    const provider: EmbeddingProvider = {
+      providerKey: "remote-x",
+      dimensions: DIM,
+      maxInputTokens: 512,
+      getMaxInputTokens: async () => 512,
+      embed: async (texts) => {
+        embeds.push(...texts);
+        return texts.map(() => new Float32Array(DIM));
+      },
+      isAvailable: async () => up,
+      getModelSizeBytes: () => 0,
+    };
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder: provider,
+      store,
+      debounceMs: 30,
+    });
+    // Through start(), the first build of a provider...
+    const failed = indexer.start({ requireProvider: true });
+    await expect(failed).rejects.toBeInstanceOf(
+      EmbeddingProviderUnavailableError,
+    );
+    await expect(failed).rejects.toThrow("remote-x");
+    // ...and through rebuildAll(), a Retry on the indexer start() left
+    // subscribed.
+    await expect(
+      indexer.rebuildAll({ requireProvider: true }),
+    ).rejects.toBeInstanceOf(EmbeddingProviderUnavailableError);
+    expect(embeds).toEqual([]);
+    expect(store.size()).toBe(0);
+
+    up = true;
+    await indexer.rebuildAll({ requireProvider: true });
+    expect(store.size()).toBe(1);
+    await indexer.stop();
+  });
+
   test("a path renamed or deleted while no indexer ran is pruned on the next start", async () => {
     const { vault, files } = makeVault({
       "old.md": "alpha",
@@ -1142,6 +1186,26 @@ describe("low-power indexer", () => {
     expect(pathsOf(await collect(localStore))).toEqual(
       new Set(["new.md", "kept.md"]),
     );
+  });
+
+  test("rebuildAll({ requireProvider }) throws when the provider is unavailable, and skips quietly without it", async () => {
+    const localStore = await makeStore();
+    const { vault } = makeMtimeVault({
+      "a.md": { content: "alpha", mtime: 100 },
+    });
+    const { embedder } = fakeEmbeddingProvider();
+    const indexer = createLowPowerIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder: { ...embedder, isAvailable: async () => false },
+      store: localStore,
+      intervalMs: 1_000_000,
+    });
+    await indexer.rebuildAll();
+    await expect(
+      indexer.rebuildAll({ requireProvider: true }),
+    ).rejects.toBeInstanceOf(EmbeddingProviderUnavailableError);
+    expect(localStore.size()).toBe(0);
   });
 
   test("first start processes every file (lastSeenMtime is empty)", async () => {
