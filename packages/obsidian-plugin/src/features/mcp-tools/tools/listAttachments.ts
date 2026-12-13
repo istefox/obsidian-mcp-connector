@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { TFile, type App } from "obsidian";
 import { createExclusionFilter } from "$/shared/isUserIgnored";
 import {
@@ -11,31 +12,35 @@ import { comparePaths, folderPrefix } from "../services/pathUtils";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 
-export const listAttachmentsSchema = type({
-  name: '"list_attachments"',
-  arguments: {
-    "path?": type("string>0").describe(
-      "Vault-relative path of one note. Only the attachments that note links to or embeds are returned, with the number of references from that note. Takes precedence over `folder`.",
-    ),
-    "folder?": type("string>0").describe(
-      "Vault-relative folder. Only attachments stored under it (recursively) are returned.",
-    ),
-    "extensions?": type("string[]").describe(
-      'Keep only these file extensions, case-insensitive, with or without the dot (e.g. ["png", ".pdf"]).',
-    ),
-    "unreferencedOnly?": type("boolean").describe(
-      "When `true`, return only attachments no file in the vault links to or embeds: the candidates for cleanup. Ignored when `path` is set.",
-    ),
-    "sortBy?": type('"path"|"size"|"mtime"').describe(
-      "Sort order: `path` ascending (default), `size` descending or `mtime` descending (most recent first). Ties fall back to path.",
-    ),
-    "offset?": type("number.integer>=0").describe(
-      "Entries to skip before the first returned one (default 0), for paging.",
-    ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Lists attachments (every file that is not a `.md`, `.canvas` or `.base` note) across the vault, under one folder, or linked from one note. Each entry has `path`, `extension`, `kind`, `mime`, `size`, `mtime`, `referencedBy` and `references`. `unreferencedOnly` finds orphans; `totalBytes` sums the set. Excluded files are omitted. Read-only.",
+export const listAttachmentsSchema = lazyToolSchema("list_attachments", () =>
+  type({
+    name: '"list_attachments"',
+    arguments: {
+      "path?": type("string>0").describe(
+        "Vault-relative path of one note. Only the attachments that note links to or embeds are returned, with the number of references from that note. Takes precedence over `folder`.",
+      ),
+      "folder?": type("string>0").describe(
+        "Vault-relative folder. Only attachments stored under it (recursively) are returned.",
+      ),
+      "extensions?": type("string[]").describe(
+        'Keep only these file extensions, case-insensitive, with or without the dot (e.g. ["png", ".pdf"]).',
+      ),
+      "unreferencedOnly?": type("boolean").describe(
+        "When `true`, return only attachments no file in the vault links to or embeds: the candidates for cleanup. Ignored when `path` is set.",
+      ),
+      "sortBy?": type('"path"|"size"|"mtime"').describe(
+        "Sort order: `path` ascending (default), `size` descending or `mtime` descending (most recent first). Ties fall back to path.",
+      ),
+      "offset?": type("number.integer>=0").describe(
+        "Entries to skip before the first returned one (default 0), for paging.",
+      ),
+      "limit?": type("number>0").describe(
+        "Max results returned (default 200).",
+      ),
+    },
+  }).describe(
+    "Lists attachments (every file that is not a `.md`, `.canvas` or `.base` note) across the vault, under one folder, or linked from one note. Each entry has `path`, `extension`, `kind`, `mime`, `size`, `mtime`, `referencedBy` and `references`. `unreferencedOnly` finds orphans; `totalBytes` sums the set. Excluded files are omitted. Read-only.",
+  ),
 );
 
 export type ListAttachmentsContext = {

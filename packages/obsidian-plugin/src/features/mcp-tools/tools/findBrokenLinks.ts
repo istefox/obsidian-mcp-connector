@@ -1,22 +1,27 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { logger } from "$/shared/logger";
 import { isUnderFolder, normalizeFolderEntry } from "$/shared/pathPolicy";
 import { resolveLinkTarget } from "../services/resolveLinkTarget";
 
-export const findBrokenLinksSchema = type({
-  name: '"find_broken_links"',
-  arguments: {
-    "exclude_folders?": type("string[]").describe(
-      'Vault-relative folder prefixes to skip. Default: `["templates","attachments","_archive"]`. Override is complete (not additive): passing `["custom"]` scans templates too.',
-    ),
-    "scope?": type("string[]").describe(
-      "Optional list of vault-relative paths or folder prefixes to limit the scan. A folder prefix matches any file under it. Omit for vault-wide scan.",
-    ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Scans the vault (or a scoped subset) for unresolved links (wiki-links, markdown links, embeds, frontmatter links) and returns each with source file, 1-based line, target, syntax, type and a reason (`file_not_found`, or `subpath_not_found` for a missing `#heading`/`#^block` anchor). Metadata cache only. Read-only.",
+export const findBrokenLinksSchema = lazyToolSchema("find_broken_links", () =>
+  type({
+    name: '"find_broken_links"',
+    arguments: {
+      "exclude_folders?": type("string[]").describe(
+        'Vault-relative folder prefixes to skip. Default: `["templates","attachments","_archive"]`. Override is complete (not additive): passing `["custom"]` scans templates too.',
+      ),
+      "scope?": type("string[]").describe(
+        "Optional list of vault-relative paths or folder prefixes to limit the scan. A folder prefix matches any file under it. Omit for vault-wide scan.",
+      ),
+      "limit?": type("number>0").describe(
+        "Max results returned (default 200).",
+      ),
+    },
+  }).describe(
+    "Scans the vault (or a scoped subset) for unresolved links (wiki-links, markdown links, embeds, frontmatter links) and returns each with source file, 1-based line, target, syntax, type and a reason (`file_not_found`, or `subpath_not_found` for a missing `#heading`/`#^block` anchor). Metadata cache only. Read-only.",
+  ),
 );
 
 export type FindBrokenLinksContext = {

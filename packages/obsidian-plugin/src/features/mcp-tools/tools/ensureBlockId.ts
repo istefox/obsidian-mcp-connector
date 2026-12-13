@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { resolveHeadingForWrite } from "../services/anchorTargets";
 import {
@@ -15,27 +16,29 @@ import { fsErrorMessage } from "../services/fsErrorMessage";
 import { errorJson, successJson } from "../services/responseBuilders";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 
-export const ensureBlockIdSchema = type({
-  name: '"ensure_block_id"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path of the markdown file.",
-    ),
-    "line?": type("number.integer>=0").describe(
-      "0-indexed line inside the block to address (a search hit, a `list_tasks` line, ...). Either `line` or `heading` is required.",
-    ),
-    "heading?": type("string>0").describe(
-      "A heading in the file (exact text or `Parent::Child` path): the target is the first block under it. Use `get_note_outline` to see the headings.",
-    ),
-    "id?": type("string>0").describe(
-      "Block id to write when the block has none (Latin letters, digits and dashes). Omitted: a 6-character id is generated. If the block already carries an id, that one is returned and this value is ignored.",
-    ),
-    "dry_run?": type("boolean").describe(
-      "When `true`, reports what would be written without touching the file. Default `false`.",
-    ),
-  },
-}).describe(
-  "Returns a stable `^block-id` for a block of a note, creating one when missing, so it can be linked or embedded with `[[note#^id]]`. Placed per Obsidian's rules (end of a paragraph, on a list item's line, or on its own line after a table, code block, quote or callout). Idempotent. Returns `id`, `created`, `line`, `link` and an `obsidian://` URI.",
+export const ensureBlockIdSchema = lazyToolSchema("ensure_block_id", () =>
+  type({
+    name: '"ensure_block_id"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path of the markdown file.",
+      ),
+      "line?": type("number.integer>=0").describe(
+        "0-indexed line inside the block to address (a search hit, a `list_tasks` line, ...). Either `line` or `heading` is required.",
+      ),
+      "heading?": type("string>0").describe(
+        "A heading in the file (exact text or `Parent::Child` path): the target is the first block under it. Use `get_note_outline` to see the headings.",
+      ),
+      "id?": type("string>0").describe(
+        "Block id to write when the block has none (Latin letters, digits and dashes). Omitted: a 6-character id is generated. If the block already carries an id, that one is returned and this value is ignored.",
+      ),
+      "dry_run?": type("boolean").describe(
+        "When `true`, reports what would be written without touching the file. Default `false`.",
+      ),
+    },
+  }).describe(
+    "Returns a stable `^block-id` for a block of a note, creating one when missing, so it can be linked or embedded with `[[note#^id]]`. Placed per Obsidian's rules (end of a paragraph, on a list item's line, or on its own line after a table, code block, quote or callout). Idempotent. Returns `id`, `created`, `line`, `link` and an `obsidian://` URI.",
+  ),
 );
 
 export type EnsureBlockIdContext = {

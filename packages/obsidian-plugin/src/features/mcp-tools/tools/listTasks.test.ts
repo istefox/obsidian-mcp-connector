@@ -50,12 +50,14 @@ async function run(args: Record<string, unknown>) {
 
 describe("list_tasks", () => {
   test("schema declares the tool name", () => {
-    expect(listTasksSchema.get("name").toString()).toContain("list_tasks");
+    expect(listTasksSchema.schema().get("name").toString()).toContain(
+      "list_tasks",
+    );
     expect(() =>
-      listTasksSchema.get("arguments").assert({ status: "maybe" }),
+      listTasksSchema.schema().get("arguments").assert({ status: "maybe" }),
     ).toThrow();
     expect(() =>
-      listTasksSchema.get("arguments").assert({ limit: 0 }),
+      listTasksSchema.schema().get("arguments").assert({ limit: 0 }),
     ).toThrow();
   });
 
@@ -267,7 +269,7 @@ describe("list_tasks: paging", () => {
   });
 
   test("schema accepts offset and rejects a negative one", () => {
-    const args = listTasksSchema.get("arguments");
+    const args = listTasksSchema.schema().get("arguments");
     expect(() => args.assert({ offset: 3 })).not.toThrow();
     expect(() => args.assert({ offset: -1 })).toThrow();
   });

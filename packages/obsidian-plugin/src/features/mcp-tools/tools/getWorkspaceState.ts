@@ -1,16 +1,21 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App, WorkspaceLeaf } from "obsidian";
 import { successJson } from "../services/responseBuilders";
 
-export const getWorkspaceStateSchema = type({
-  name: '"get_workspace_state"',
-  arguments: {
-    "includeSidebars?": type("boolean").describe(
-      "Also list the leaves docked in the left and right sidebars (file explorer, search, outline, backlinks, ...). Default false: main area and pop-out windows only.",
+export const getWorkspaceStateSchema = lazyToolSchema(
+  "get_workspace_state",
+  () =>
+    type({
+      name: '"get_workspace_state"',
+      arguments: {
+        "includeSidebars?": type("boolean").describe(
+          "Also list the leaves docked in the left and right sidebars (file explorer, search, outline, backlinks, ...). Default false: main area and pop-out windows only.",
+        ),
+      },
+    }).describe(
+      "Returns what is open in Obsidian right now: every tab (leaf) with location, view type, title, file, editor mode, pin state and active flag; the active file; and recently opened files, newest first. Read-only. Use it to see what the user is working on before reading or editing, or to find the tab a note is already open in.",
     ),
-  },
-}).describe(
-  "Returns what is open in Obsidian right now: every tab (leaf) with location, view type, title, file, editor mode, pin state and active flag; the active file; and recently opened files, newest first. Read-only. Use it to see what the user is working on before reading or editing, or to find the tab a note is already open in.",
 );
 
 export type GetWorkspaceStateContext = {

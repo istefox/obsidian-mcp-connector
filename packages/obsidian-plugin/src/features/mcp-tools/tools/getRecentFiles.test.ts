@@ -20,7 +20,7 @@ beforeEach(() => {
 
 describe("get_recent_files tool", () => {
   test("schema declares the tool name", () => {
-    expect(getRecentFilesSchema.get("name")?.toString()).toContain(
+    expect(getRecentFilesSchema.schema().get("name")?.toString()).toContain(
       "get_recent_files",
     );
   });
@@ -213,7 +213,7 @@ describe("get_recent_files tool", () => {
     // and the parsed value on success — `instanceof type.errors` is the
     // canonical predicate.
     const validate = (limit: unknown) =>
-      getRecentFilesSchema({
+      getRecentFilesSchema.schema()({
         name: "get_recent_files",
         arguments: { limit },
       });
@@ -229,7 +229,7 @@ describe("get_recent_files tool", () => {
 
     // Omitted `limit` is valid (handler applies the default of 20).
     expect(
-      getRecentFilesSchema({
+      getRecentFilesSchema.schema()({
         name: "get_recent_files",
         arguments: {},
       }) instanceof type.errors,

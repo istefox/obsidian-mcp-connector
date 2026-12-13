@@ -1,10 +1,13 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successJson, type ToolResponse } from "../services/responseBuilders";
 
-export const getServerInfoSchema = type({
-  name: '"get_server_info"',
-  arguments: {},
-}).describe("Returns health status and version of the MCP Connector server.");
+export const getServerInfoSchema = lazyToolSchema("get_server_info", () =>
+  type({
+    name: '"get_server_info"',
+    arguments: {},
+  }).describe("Returns health status and version of the MCP Connector server."),
+);
 
 export type LocalTransportInfo = {
   protocol: "http";

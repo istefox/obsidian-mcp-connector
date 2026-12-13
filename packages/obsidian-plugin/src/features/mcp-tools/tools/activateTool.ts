@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { ToolLoadingManager } from "$/features/adaptive-tool-loading/toolLoadingManager";
@@ -9,16 +10,18 @@ import {
 import type { PluginDataLike, ToolScope } from "$/shared/types";
 import type { RegistryLike } from "$/features/adaptive-tool-loading/types";
 
-export const activateToolSchema = type({
-  name: '"activate_tool"',
-  arguments: {
-    name: type("string").describe("Exact name of the tool to activate."),
-    "persist?": type("boolean").describe(
-      "If true, write the promotion to data.json so it survives plugin reloads. Defaults to false (in-memory until the plugin reloads, available immediately).",
-    ),
-  },
-}).describe(
-  "Promotes an inactive tool to active status. With persist=false (default) the tool is available immediately and stays active until the Obsidian plugin reloads. With persist=true the promotion is saved and survives plugin reloads. Run tool_catalog first to see available tool names.",
+export const activateToolSchema = lazyToolSchema("activate_tool", () =>
+  type({
+    name: '"activate_tool"',
+    arguments: {
+      name: type("string").describe("Exact name of the tool to activate."),
+      "persist?": type("boolean").describe(
+        "If true, write the promotion to data.json so it survives plugin reloads. Defaults to false (in-memory until the plugin reloads, available immediately).",
+      ),
+    },
+  }).describe(
+    "Promotes an inactive tool to active status. With persist=false (default) the tool is available immediately and stays active until the Obsidian plugin reloads. With persist=true the promotion is saved and survives plugin reloads. Run tool_catalog first to see available tool names.",
+  ),
 );
 
 export async function activateToolHandler({

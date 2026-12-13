@@ -21,9 +21,9 @@ function b64(text: string): string {
 
 describe("create_vault_binary_file tool", () => {
   test("schema declares the tool name", () => {
-    expect(createVaultBinaryFileSchema.get("name")?.toString()).toContain(
-      "create_vault_binary_file",
-    );
+    expect(
+      createVaultBinaryFileSchema.schema().get("name")?.toString(),
+    ).toContain("create_vault_binary_file");
   });
 
   test("base64ToBuf round-trips through btoa/atob-style encoding", () => {
@@ -112,7 +112,7 @@ describe("create_vault_binary_file tool", () => {
 describe("create_vault_binary_file — schema-level base64 validation is not weakened (R-08)", () => {
   test("schema.assert rejects non-base64 content before the handler ever runs", () => {
     expect(() =>
-      createVaultBinaryFileSchema.assert({
+      createVaultBinaryFileSchema.schema().assert({
         name: "create_vault_binary_file",
         arguments: { path: "bad.png", content: "not-valid-base64!!!" },
       }),
@@ -123,7 +123,7 @@ describe("create_vault_binary_file — schema-level base64 validation is not wea
     // Underscore and '@' are outside even a loosened base64 charset; this
     // must fail regardless of how the pattern is simplified.
     expect(() =>
-      createVaultBinaryFileSchema.assert({
+      createVaultBinaryFileSchema.schema().assert({
         name: "create_vault_binary_file",
         arguments: { path: "bad.png", content: "abc_def@ghi" },
       }),
@@ -133,7 +133,7 @@ describe("create_vault_binary_file — schema-level base64 validation is not wea
   test("schema.assert accepts genuinely valid base64 content unchanged", () => {
     const validB64 = b64("fake-png-bytes");
     expect(() =>
-      createVaultBinaryFileSchema.assert({
+      createVaultBinaryFileSchema.schema().assert({
         name: "create_vault_binary_file",
         arguments: { path: "ok.png", content: validB64 },
       }),

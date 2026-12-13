@@ -29,7 +29,7 @@ function parse(result: { content: Array<{ text: string }> }) {
 
 describe("get_vault_tree tool", () => {
   test("schema declares the tool name", () => {
-    expect(getVaultTreeSchema.get("name")?.toString()).toContain(
+    expect(getVaultTreeSchema.schema().get("name")?.toString()).toContain(
       "get_vault_tree",
     );
   });

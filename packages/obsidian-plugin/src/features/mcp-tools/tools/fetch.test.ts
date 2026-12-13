@@ -6,7 +6,7 @@ beforeEach(() => resetMockVault());
 
 describe("fetch tool", () => {
   test("schema declares the tool name", () => {
-    expect(fetchSchema.get("name")?.toString()).toContain("fetch");
+    expect(fetchSchema.schema().get("name")?.toString()).toContain("fetch");
   });
 
   test("returns Markdown by default for HTML content", async () => {

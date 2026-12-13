@@ -16,7 +16,7 @@ beforeEach(() => resetMockVault());
 
 describe("rename_heading tool", () => {
   test("schema declares the tool name", () => {
-    expect(renameHeadingSchema.get("name")?.toString()).toContain(
+    expect(renameHeadingSchema.schema().get("name")?.toString()).toContain(
       "rename_heading",
     );
   });

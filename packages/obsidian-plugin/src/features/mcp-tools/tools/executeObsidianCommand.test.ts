@@ -19,9 +19,9 @@ beforeEach(() => {
 
 describe("execute_obsidian_command tool", () => {
   test("schema declares the tool name", () => {
-    expect(executeObsidianCommandSchema.get("name")?.toString()).toContain(
-      "execute_obsidian_command",
-    );
+    expect(
+      executeObsidianCommandSchema.schema().get("name")?.toString(),
+    ).toContain("execute_obsidian_command");
   });
 
   test("denies command when permission disabled (default)", async () => {

@@ -51,7 +51,7 @@ function fakeProvider(opts: {
 
 describe("search_vault_smart tool — dispatch contract (T11)", () => {
   test("schema declares the tool name", () => {
-    expect(searchVaultSmartSchema.get("name")?.toString()).toContain(
+    expect(searchVaultSmartSchema.schema().get("name")?.toString()).toContain(
       "search_vault_smart",
     );
   });

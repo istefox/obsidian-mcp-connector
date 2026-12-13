@@ -17,9 +17,9 @@ describe("get_vault_file_partial tool", () => {
   // ── Common ────────────────────────────────────────────────────────────────
 
   test("schema declares the tool name", () => {
-    expect(getVaultFilePartialSchema.get("name")?.toString()).toContain(
-      "get_vault_file_partial",
-    );
+    expect(
+      getVaultFilePartialSchema.schema().get("name")?.toString(),
+    ).toContain("get_vault_file_partial");
   });
 
   test("returns isError when filename does not resolve", async () => {

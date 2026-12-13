@@ -14,7 +14,7 @@ beforeEach(() => resetMockVault());
 
 describe("find_broken_links tool", () => {
   test("schema declares the tool name", () => {
-    expect(findBrokenLinksSchema.get("name")?.toString()).toContain(
+    expect(findBrokenLinksSchema.schema().get("name")?.toString()).toContain(
       "find_broken_links",
     );
   });

@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 import { withVaultWriteLock } from "$/features/mcp-tools/services/vaultWriteLock";
@@ -6,18 +7,20 @@ import { checkWholeFilePrecondition } from "$/features/mcp-tools/services/wholeF
 import { resolveRequireWritePreconditions } from "$/features/mcp-tools/services/writePreconditionSetting";
 import type McpToolsPlugin from "$/main";
 
-export const updateActiveFileSchema = type({
-  name: '"update_active_file"',
-  arguments: {
-    content: type("string").describe(
-      "Full new markdown content to replace the current active file's content with. Pass expectedContent to guard against silently overwriting a change you have not seen.",
-    ),
-    "expectedContent?": type("string").describe(
-      "The whole current content of the active note, as read via get_active_file. When it no longer matches, the write is refused instead of overwriting a change you have not seen. Whitespace-insensitive, compared over the WHOLE file: to change part of it use patch_active_file. Mandatory if this vault requires write preconditions.",
-    ),
-  },
-}).describe(
-  "Overwrites the entire content of the currently active note with the supplied content — guarded by expectedContent when given, or required by this vault's write-precondition setting.",
+export const updateActiveFileSchema = lazyToolSchema("update_active_file", () =>
+  type({
+    name: '"update_active_file"',
+    arguments: {
+      content: type("string").describe(
+        "Full new markdown content to replace the current active file's content with. Pass expectedContent to guard against silently overwriting a change you have not seen.",
+      ),
+      "expectedContent?": type("string").describe(
+        "The whole current content of the active note, as read via get_active_file. When it no longer matches, the write is refused instead of overwriting a change you have not seen. Whitespace-insensitive, compared over the WHOLE file: to change part of it use patch_active_file. Mandatory if this vault requires write preconditions.",
+      ),
+    },
+  }).describe(
+    "Overwrites the entire content of the currently active note with the supplied content — guarded by expectedContent when given, or required by this vault's write-precondition setting.",
+  ),
 );
 
 export type UpdateActiveFileContext = {

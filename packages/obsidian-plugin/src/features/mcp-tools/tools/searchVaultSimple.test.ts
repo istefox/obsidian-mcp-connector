@@ -9,7 +9,7 @@ beforeEach(() => resetMockVault());
 
 describe("search_vault_simple tool", () => {
   test("schema declares the tool name", () => {
-    expect(searchVaultSimpleSchema.get("name")?.toString()).toContain(
+    expect(searchVaultSimpleSchema.schema().get("name")?.toString()).toContain(
       "search_vault_simple",
     );
   });

@@ -23,7 +23,7 @@ function readFm(path: string): Record<string, unknown> | undefined {
 
 describe("delete_note_property tool", () => {
   test("schema declares the tool name", () => {
-    expect(deleteNotePropertySchema.get("name")?.toString()).toContain(
+    expect(deleteNotePropertySchema.schema().get("name")?.toString()).toContain(
       "delete_note_property",
     );
   });

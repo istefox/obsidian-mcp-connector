@@ -11,6 +11,11 @@ import { logger } from "$/shared";
 import { scrubArgumentValues } from "$/shared/log/redact";
 import { isActiveFor } from "$/features/adaptive-tool-loading/resolveToolScope";
 import type { ToolScope } from "$/shared/types";
+import {
+  isLazyToolSchema,
+  lazyToolSchema,
+  type LazyToolSchema,
+} from "$/shared/lazyToolSchema";
 
 interface HandlerContext {
   server: McpServer;
@@ -440,7 +445,12 @@ export class ToolRegistryClass<
   // clear) bypassed register()'s bookkeeping (byName/enabled/listCache)
   // and could silently desync the registry if any caller reached for
   // them. The handler map is now private; register() is the only way in.
-  private handlers = new Map<TSchema, THandler>();
+  //
+  // Keyed on the tool's lazy handle, not on the compiled ArkType `Type`
+  // (#629): registering, flag changes and name lookups never compile a
+  // schema, so all of them stay off the load path. `slot.schema()` builds
+  // it on the first list or call.
+  private handlers = new Map<LazyToolSchema<TSchema>, THandler>();
 
   // ADR-0010: the single `enabled` Set is split into two independent
   // disable flags so `list()`/`dispatch()` can tell WHY a tool is
@@ -448,11 +458,11 @@ export class ToolRegistryClass<
   // via activate_tool) vs the user's tool-toggle settings (hard,
   // user-authored, must never be cleared by an MCP client). A tool is
   // served only when it is in NEITHER set.
-  private adaptiveDisabled = new Set<TSchema>();
-  private userDisabled = new Set<TSchema>();
+  private adaptiveDisabled = new Set<LazyToolSchema<TSchema>>();
+  private userDisabled = new Set<LazyToolSchema<TSchema>>();
 
-  private isServed = (schema: TSchema): boolean =>
-    !this.adaptiveDisabled.has(schema) && !this.userDisabled.has(schema);
+  private isServed = (slot: LazyToolSchema<TSchema>): boolean =>
+    !this.adaptiveDisabled.has(slot) && !this.userDisabled.has(slot);
 
   /**
    * Every registered tool's wire entry, tagged with its schema. This is
@@ -464,8 +474,9 @@ export class ToolRegistryClass<
    * costs an array filter rather than a schema re-derivation
    * (ADR-0014 §3).
    */
-  private entriesCache: { schema: TSchema; entry: ToolListEntry }[] | null =
-    null;
+  private entriesCache:
+    | { slot: LazyToolSchema<TSchema>; entry: ToolListEntry }[]
+    | null = null;
 
   /**
    * Memoized result of the UNSCOPED `list()`. Filtering the entries is
@@ -490,15 +501,21 @@ export class ToolRegistryClass<
   /** MCP tool `_meta`, keyed by public tool name (set via setMeta). */
   private metaByName = new Map<string, Record<string, unknown>>();
 
-  /** Public tool name → schema, built at register() time for O(1) lookups. */
-  private byName = new Map<string, TSchema>();
+  /** Public tool name → handle, built at register() time for O(1) lookups. */
+  private byName = new Map<string, LazyToolSchema<TSchema>>();
 
   /**
-   * Public tool name per schema, filled on first use. `listAll()` runs
-   * once per request to resolve the caller's scope, and deriving ~50
-   * names through `toJsonSchema()` each time was the single largest
-   * fixed cost on that path; a schema's name never changes after
-   * registration, so one derivation is enough.
+   * Handle per already-compiled schema, for the callers that still pass a
+   * `Type` (tests, and `enable`/`disable` by schema). A tool registered
+   * through its lazy handle never lands here.
+   */
+  private slotByType = new WeakMap<TSchema, LazyToolSchema<TSchema>>();
+
+  /**
+   * Public tool name per compiled schema, for a tool registered as a
+   * `Type` rather than a lazy handle (whose name is a plain string). A
+   * schema's name never changes, so one `toJsonSchema()` derivation is
+   * enough.
    */
   private nameBySchema = new WeakMap<TSchema, string>();
 
@@ -638,20 +655,48 @@ export class ToolRegistryClass<
       request: Schema["infer"],
       context: HandlerContext,
     ) => ResultSchema | Promise<ResultSchema>,
-  >(schema: Schema, handler: Handler) {
-    const name = this.toolNameOf(schema);
+  >(schema: Schema | LazyToolSchema<Schema>, handler: Handler) {
+    const slot = this.slotFor(schema);
+    const name = slot.name;
     if (this.byName.has(name)) {
       throw new Error(`Tool already registered: ${name}`);
     }
-    this.byName.set(name, schema);
+    this.byName.set(name, slot);
     // A newly registered tool starts in neither disable Set (served by
     // default), so no explicit "add to enabled" step is needed — but
     // the memoized list() must still be invalidated explicitly since
     // that no longer happens as a side effect of an enable() call.
     this.invalidateEntries();
-    this.handlers.set(schema, handler as unknown as THandler);
+    this.handlers.set(slot, handler as unknown as THandler);
     return this;
   }
+
+  /**
+   * The handle to register: a lazy one as given, or a compiled `Type`
+   * wrapped once in a handle whose name is read off the schema itself.
+   */
+  private slotFor = (
+    schema: TSchema | LazyToolSchema<TSchema>,
+  ): LazyToolSchema<TSchema> => {
+    if (isLazyToolSchema(schema)) return schema as LazyToolSchema<TSchema>;
+    const compiled = schema as TSchema;
+    let slot = this.slotByType.get(compiled);
+    if (!slot) {
+      slot = lazyToolSchema(this.toolNameOf(compiled), () => compiled);
+      this.slotByType.set(compiled, slot);
+    }
+    return slot;
+  };
+
+  /** The registered handle for `schema`, or undefined if it never registered. */
+  private registeredSlot = (
+    schema: TSchema | LazyToolSchema<TSchema>,
+  ): LazyToolSchema<TSchema> | undefined => {
+    const slot = isLazyToolSchema(schema)
+      ? (schema as LazyToolSchema<TSchema>)
+      : this.slotByType.get(schema as TSchema);
+    return slot && this.handlers.has(slot) ? slot : undefined;
+  };
 
   /**
    * Drop the derived entries and, with them, the filtered view built on
@@ -668,15 +713,15 @@ export class ToolRegistryClass<
    * memoized `list()` result. Every mutator below routes through this
    * so cache invalidation cannot be forgotten on one path.
    */
-  private setFlag = <Schema extends TSchema>(
-    set: Set<TSchema>,
-    schema: Schema,
+  private setFlag = (
+    set: Set<LazyToolSchema<TSchema>>,
+    slot: LazyToolSchema<TSchema>,
     disabled: boolean,
   ) => {
     if (disabled) {
-      set.add(schema);
+      set.add(slot);
     } else {
-      set.delete(schema);
+      set.delete(slot);
     }
     this.listCache = null;
   };
@@ -688,13 +733,15 @@ export class ToolRegistryClass<
   // `enableInRegistry: (name) => toolRegistry.enableByName(name)` wiring
   // satisfy "activate_tool clears only the adaptive flag" with zero
   // changes to the composition root.
-  enable = <Schema extends TSchema>(schema: Schema) => {
-    this.setFlag(this.adaptiveDisabled, schema, false);
+  enable = (schema: TSchema | LazyToolSchema<TSchema>) => {
+    const slot = this.registeredSlot(schema);
+    if (slot) this.setFlag(this.adaptiveDisabled, slot, false);
     return this;
   };
 
-  disable = <Schema extends TSchema>(schema: Schema) => {
-    this.setFlag(this.adaptiveDisabled, schema, true);
+  disable = (schema: TSchema | LazyToolSchema<TSchema>) => {
+    const slot = this.registeredSlot(schema);
+    if (slot) this.setFlag(this.adaptiveDisabled, slot, true);
     return this;
   };
 
@@ -704,16 +751,16 @@ export class ToolRegistryClass<
    * Returns `true` if a matching tool was found, `false` otherwise.
    */
   enableByName = (name: string): boolean => {
-    const schema = this.byName.get(name);
-    if (!schema) return false;
-    this.enable(schema);
+    const slot = this.byName.get(name);
+    if (!slot) return false;
+    this.setFlag(this.adaptiveDisabled, slot, false);
     return true;
   };
 
   disableByName = (name: string): boolean => {
-    const schema = this.byName.get(name);
-    if (!schema) return false;
-    this.disable(schema);
+    const slot = this.byName.get(name);
+    if (!slot) return false;
+    this.setFlag(this.adaptiveDisabled, slot, true);
     return true;
   };
 
@@ -723,16 +770,16 @@ export class ToolRegistryClass<
    * unknown name without throwing.
    */
   setAdaptiveDisabled = (name: string, disabled: boolean): boolean => {
-    const schema = this.byName.get(name);
-    if (!schema) return false;
-    this.setFlag(this.adaptiveDisabled, schema, disabled);
+    const slot = this.byName.get(name);
+    if (!slot) return false;
+    this.setFlag(this.adaptiveDisabled, slot, disabled);
     return true;
   };
 
   setUserDisabled = (name: string, disabled: boolean): boolean => {
-    const schema = this.byName.get(name);
-    if (!schema) return false;
-    this.setFlag(this.userDisabled, schema, disabled);
+    const slot = this.byName.get(name);
+    if (!slot) return false;
+    this.setFlag(this.userDisabled, slot, disabled);
     return true;
   };
 
@@ -760,9 +807,9 @@ export class ToolRegistryClass<
    * read picks the refusal MESSAGE, not the served/refused outcome.
    */
   isInactive = (name: string, scope?: ToolScope): boolean => {
-    const schema = this.byName.get(name);
-    if (!schema || this.userDisabled.has(schema)) return false;
-    if (this.adaptiveDisabled.has(schema)) return true;
+    const slot = this.byName.get(name);
+    if (!slot || this.userDisabled.has(slot)) return false;
+    if (this.adaptiveDisabled.has(slot)) return true;
     if (!scope) return false;
     return !scope.active.has(name);
   };
@@ -772,9 +819,13 @@ export class ToolRegistryClass<
    * is NOT applied here — the filters in `list()` own that, so this memo
    * survives every flag change.
    */
-  private entries = (): { schema: TSchema; entry: ToolListEntry }[] =>
-    (this.entriesCache ??= Array.from(this.handlers.keys()).map((schema) => {
-      const name = this.toolNameOf(schema);
+  private entries = (): {
+    slot: LazyToolSchema<TSchema>;
+    entry: ToolListEntry;
+  }[] =>
+    (this.entriesCache ??= Array.from(this.handlers.keys()).map((slot) => {
+      const schema = slot.schema();
+      const name = slot.name;
       const annotations = this.annotationsByName.get(name);
       // Read-time transform, never a write-time mutation of the stored
       // map (ADR-0023 D8): `annotationsByName` keeps the source table's
@@ -786,7 +837,7 @@ export class ToolRegistryClass<
       const meta = this.metaByName.get(name);
       const title = this.titlesByName.get(name);
       return {
-        schema,
+        slot,
         entry: {
           name,
           ...(title ? { title } : {}),
@@ -818,8 +869,8 @@ export class ToolRegistryClass<
       return {
         tools: this.entries()
           .filter(
-            ({ schema, entry }) =>
-              this.isServed(schema) && scope.active.has(entry.name),
+            ({ slot, entry }) =>
+              this.isServed(slot) && scope.active.has(entry.name),
           )
           .map(({ entry }) => (omit ? withoutMetaKeys(entry, omit) : entry)),
       };
@@ -829,13 +880,13 @@ export class ToolRegistryClass<
       // scoped path above is the one every real request takes anyway.
       return {
         tools: this.entries()
-          .filter(({ schema }) => this.isServed(schema))
+          .filter(({ slot }) => this.isServed(slot))
           .map(({ entry }) => withoutMetaKeys(entry, omit)),
       };
     }
     this.listCache ??= {
       tools: this.entries()
-        .filter(({ schema }) => this.isServed(schema))
+        .filter(({ slot }) => this.isServed(slot))
         .map(({ entry }) => entry),
     };
     return this.listCache;
@@ -847,11 +898,11 @@ export class ToolRegistryClass<
     enabled: boolean;
     userDisabled: boolean;
   }[] =>
-    Array.from(this.handlers.keys()).map((schema) => ({
-      name: this.toolNameOf(schema),
-      description: schema.description ?? "",
-      enabled: this.isServed(schema),
-      userDisabled: this.userDisabled.has(schema),
+    Array.from(this.handlers.keys()).map((slot) => ({
+      name: slot.name,
+      description: slot.schema().description ?? "",
+      enabled: this.isServed(slot),
+      userDisabled: this.userDisabled.has(slot),
     }));
 
   /**
@@ -905,14 +956,14 @@ export class ToolRegistryClass<
       // O(1) name lookup. A disabled tool must behave as if it did not
       // exist — otherwise `list()` and `dispatch()` would disagree and
       // clients could invoke tools the user explicitly turned off.
-      const schema = this.byName.get(params.name);
-      const handler = schema ? this.handlers.get(schema) : undefined;
+      const slot = this.byName.get(params.name);
+      const handler = slot ? this.handlers.get(slot) : undefined;
       const scope = context.scope;
       // (a) served globally AND inside the caller's set — dispatch.
       if (
-        schema &&
+        slot &&
         handler &&
-        isActiveFor(this.isServed(schema), params.name, scope)
+        isActiveFor(this.isServed(slot), params.name, scope)
       ) {
         // (a0) Registered, active, and refused anyway: a folder-exclusion
         // policy is in force and this tool reaches vault content by a
@@ -939,6 +990,7 @@ export class ToolRegistryClass<
             { tool: params.name },
           );
         }
+        const schema = slot.schema();
         const validParams = schema.assert(
           this.coerceBooleanParams(schema, params),
         );
@@ -960,8 +1012,8 @@ export class ToolRegistryClass<
       // `active` keeps the registry from having to know which names are
       // meta-tools.
       if (
-        schema &&
-        !this.userDisabled.has(schema) &&
+        slot &&
+        !this.userDisabled.has(slot) &&
         scope?.allowed &&
         !scope.allowed.has(params.name) &&
         !scope.active.has(params.name)
@@ -977,9 +1029,9 @@ export class ToolRegistryClass<
       // activate_tools widens the caller's own surface and the retry lands
       // on branch (a).
       if (
-        schema &&
-        !this.userDisabled.has(schema) &&
-        (this.adaptiveDisabled.has(schema) ||
+        slot &&
+        !this.userDisabled.has(slot) &&
+        (this.adaptiveDisabled.has(slot) ||
           (scope !== undefined && !scope.active.has(params.name)))
       ) {
         return errorJson(

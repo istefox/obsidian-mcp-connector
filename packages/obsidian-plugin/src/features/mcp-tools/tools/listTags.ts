@@ -1,18 +1,23 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 import { comparePaths } from "../services/pathUtils";
 
-export const listTagsSchema = type({
-  name: '"list_tags"',
-  arguments: {
-    "sort?": type('"name" | "count"').describe(
-      "Sort by tag name (alphabetical, ascending) or by usage count (descending). Defaults to 'count'.",
-    ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Lists all tags used across the vault with their usage counts, aggregating both inline `#tags` and frontmatter tags. A tag used only inside a folder the vault owner has hidden is absent from this list entirely, rather than shown with a lower count.",
+export const listTagsSchema = lazyToolSchema("list_tags", () =>
+  type({
+    name: '"list_tags"',
+    arguments: {
+      "sort?": type('"name" | "count"').describe(
+        "Sort by tag name (alphabetical, ascending) or by usage count (descending). Defaults to 'count'.",
+      ),
+      "limit?": type("number>0").describe(
+        "Max results returned (default 200).",
+      ),
+    },
+  }).describe(
+    "Lists all tags used across the vault with their usage counts, aggregating both inline `#tags` and frontmatter tags. A tag used only inside a folder the vault owner has hidden is absent from this list entirely, rather than shown with a lower count.",
+  ),
 );
 
 export type ListTagsContext = {

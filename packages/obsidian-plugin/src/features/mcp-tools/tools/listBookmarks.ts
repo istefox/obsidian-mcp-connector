@@ -1,18 +1,21 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { logger } from "$/shared/logger";
 
-export const listBookmarksSchema = type({
-  name: '"list_bookmarks"',
-  arguments: {
-    "include_types?": type(
-      '("file" | "folder" | "search" | "heading" | "block" | "group")[]',
-    ).describe(
-      'Optional filter: only include items of these types. When `"group"` is excluded, group children are flattened to the parent level instead of being nested under a group node. Omit for all types.',
-    ),
-  },
-}).describe(
-  "Returns the native Obsidian bookmarks (core Bookmarks plugin) with their full hierarchy: groups, file bookmarks, folder bookmarks, searches, heading anchors, and block refs. `enabled: false` when the Bookmarks core plugin is disabled. `total_items` counts non-group items recursively. Always read-only.",
+export const listBookmarksSchema = lazyToolSchema("list_bookmarks", () =>
+  type({
+    name: '"list_bookmarks"',
+    arguments: {
+      "include_types?": type(
+        '("file" | "folder" | "search" | "heading" | "block" | "group")[]',
+      ).describe(
+        'Optional filter: only include items of these types. When `"group"` is excluded, group children are flattened to the parent level instead of being nested under a group node. Omit for all types.',
+      ),
+    },
+  }).describe(
+    "Returns the native Obsidian bookmarks (core Bookmarks plugin) with their full hierarchy: groups, file bookmarks, folder bookmarks, searches, heading anchors, and block refs. `enabled: false` when the Bookmarks core plugin is disabled. `total_items` counts non-group items recursively. Always read-only.",
+  ),
 );
 
 export type ListBookmarksContext = {

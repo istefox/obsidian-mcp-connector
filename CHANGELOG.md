@@ -9,6 +9,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 
 - **Optional "Full speed while rebuilding in the background" setting.** When the Obsidian window is hidden or covered, macOS moves its busy threads to the efficiency cores and an embedding rebuild runs about three times slower. With this option on (Settings, Semantic Search; off by default), the plugin switches Chromium's background throttling off while a rebuild runs and switches it back on when the rebuild finishes, fails, is stopped or the plugin unloads. Off keeps today's behaviour exactly. It applies to the next rebuild, needs no reload, and does nothing where Electron's `remote` is not available (mobile). Throttling is restored at the end of the rebuild, but a window that is already hidden is only demoted again the next time it is hidden
 
+### Changed
+
+- **The plugin does less work before Obsidian finishes loading it.** Every tool's argument schema was built when `main.js` was evaluated, before `onload`. Each is now built the first time it is needed: on the first MCP request, or on a settings page that lists tool descriptions. Loading `main.js` measured about 85 ms less CPU and about 19 MB less heap (215 to 131 ms, 47 to 28 MB, Node 22, minimum of 15 runs); the first request pays about 55 ms once instead, after Obsidian has finished starting. The tool list clients receive is byte-identical (#629)
+
 ## [3.4.0] — 2026-12-04
 
 ### Changed

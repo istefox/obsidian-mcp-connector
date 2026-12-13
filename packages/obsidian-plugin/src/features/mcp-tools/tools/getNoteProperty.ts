@@ -1,18 +1,23 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson } from "../services/responseBuilders";
 
-export const getNotePropertySchema = type({
-  name: '"get_note_property"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path to the note (e.g. `Projects/Roadmap.md`).",
-    ),
-    key: type("string>0").describe("Top-level frontmatter (YAML) key to read."),
-  },
-}).describe(
-  "Reads a single frontmatter (note property) value from a vault note, preserving its native YAML type (string, number, boolean, or list). Returns `value: null` when the key is absent or the note has no frontmatter — that is not an error. For the whole frontmatter block, use `get_note_properties` (activate it first if it is not listed).",
+export const getNotePropertySchema = lazyToolSchema("get_note_property", () =>
+  type({
+    name: '"get_note_property"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path to the note (e.g. `Projects/Roadmap.md`).",
+      ),
+      key: type("string>0").describe(
+        "Top-level frontmatter (YAML) key to read.",
+      ),
+    },
+  }).describe(
+    "Reads a single frontmatter (note property) value from a vault note, preserving its native YAML type (string, number, boolean, or list). Returns `value: null` when the key is absent or the note has no frontmatter — that is not an error. For the whole frontmatter block, use `get_note_properties` (activate it first if it is not listed).",
+  ),
 );
 
 export type GetNotePropertyContext = {

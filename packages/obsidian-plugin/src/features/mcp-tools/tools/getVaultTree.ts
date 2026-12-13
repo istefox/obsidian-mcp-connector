@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { buildFolderIndex, type FolderIndex } from "../services/folderIndex";
 import {
@@ -13,24 +14,26 @@ const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 1000;
 const MAX_FILE_NAMES = 2000;
 
-export const getVaultTreeSchema = type({
-  name: '"get_vault_tree"',
-  arguments: {
-    "path?": type("string").describe(
-      "Optional vault-relative folder to use as the tree root. Empty/omitted = vault root.",
-    ),
-    "depth?": type("number.integer>=0").describe(
-      "Maximum folder levels below the root. Omitted = the whole tree; 0 = root only. `totalFolders` still counts every descendant in scope when depth cuts the returned tree short.",
-    ),
-    "includeFiles?": type("boolean").describe(
-      "When `true`, each folder node gets a `files` array of its direct child file names. At most 2000 names are returned across the tree; `filesTruncated` marks the cap.",
-    ),
-    "limit?": type("number>0").describe(
-      "Maximum folder nodes returned, including the root (default 200, clamped to 1000).",
-    ),
-  },
-}).describe(
-  "Returns the folder hierarchy as a nested tree, including empty folders. `path` scopes to a subtree, `depth` limits levels, `includeFiles` adds direct file names (at most 2000; `filesTruncated` marks the cap). `limit` caps folder nodes; `truncated` reports it, and `totalFolders` counts every descendant even when `depth` cuts the tree. Read-only.",
+export const getVaultTreeSchema = lazyToolSchema("get_vault_tree", () =>
+  type({
+    name: '"get_vault_tree"',
+    arguments: {
+      "path?": type("string").describe(
+        "Optional vault-relative folder to use as the tree root. Empty/omitted = vault root.",
+      ),
+      "depth?": type("number.integer>=0").describe(
+        "Maximum folder levels below the root. Omitted = the whole tree; 0 = root only. `totalFolders` still counts every descendant in scope when depth cuts the returned tree short.",
+      ),
+      "includeFiles?": type("boolean").describe(
+        "When `true`, each folder node gets a `files` array of its direct child file names. At most 2000 names are returned across the tree; `filesTruncated` marks the cap.",
+      ),
+      "limit?": type("number>0").describe(
+        "Maximum folder nodes returned, including the root (default 200, clamped to 1000).",
+      ),
+    },
+  }).describe(
+    "Returns the folder hierarchy as a nested tree, including empty folders. `path` scopes to a subtree, `depth` limits levels, `includeFiles` adds direct file names (at most 2000; `filesTruncated` marks the cap). `limit` caps folder nodes; `truncated` reports it, and `totalFolders` counts every descendant even when `depth` cuts the tree. Read-only.",
+  ),
 );
 
 export type GetVaultTreeContext = {

@@ -9,7 +9,7 @@ beforeEach(() => resetMockVault());
 
 describe("show_file_in_obsidian tool", () => {
   test("schema declares the tool name", () => {
-    expect(showFileInObsidianSchema.get("name")?.toString()).toContain(
+    expect(showFileInObsidianSchema.schema().get("name")?.toString()).toContain(
       "show_file_in_obsidian",
     );
   });
@@ -60,7 +60,9 @@ describe("show_file_in_obsidian tool", () => {
   });
 
   test("schema no longer advertises createIfMissing", () => {
-    const json = JSON.stringify(showFileInObsidianSchema.toJsonSchema());
+    const json = JSON.stringify(
+      showFileInObsidianSchema.schema().toJsonSchema(),
+    );
     expect(json).not.toContain("createIfMissing");
   });
 

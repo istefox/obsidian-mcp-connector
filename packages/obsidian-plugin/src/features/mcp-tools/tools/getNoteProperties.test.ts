@@ -23,7 +23,7 @@ async function run(path: string) {
 
 describe("get_note_properties", () => {
   test("schema declares the tool name", () => {
-    expect(getNotePropertiesSchema.get("name").toString()).toContain(
+    expect(getNotePropertiesSchema.schema().get("name").toString()).toContain(
       "get_note_properties",
     );
   });

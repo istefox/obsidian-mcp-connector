@@ -86,10 +86,10 @@ async function doc() {
 
 describe("update_canvas_node", () => {
   test("schema: name, nullable subpath/label/color, positive size", () => {
-    expect(updateCanvasNodeSchema.get("name").toString()).toContain(
+    expect(updateCanvasNodeSchema.schema().get("name").toString()).toContain(
       "update_canvas_node",
     );
-    const a = updateCanvasNodeSchema.get("arguments");
+    const a = updateCanvasNodeSchema.schema().get("arguments");
     expect(
       a.assert({
         path: "b.canvas",

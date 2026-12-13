@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { logger } from "$/shared/logger";
 import { scrubArgumentValues } from "$/shared/log/redact";
@@ -9,27 +10,29 @@ import { compileSafeRegex, makeScopeFilter } from "../services/safeRegex";
 /** Reads per batch: bounds memory while hiding vault.read latency. */
 const READ_BATCH_SIZE = 8;
 
-export const searchAndReplaceSchema = type({
-  name: '"search_and_replace"',
-  arguments: {
-    pattern: type("string>0").describe(
-      "JavaScript regex pattern (passed to `new RegExp(pattern, flags)`). Do not include surrounding `/` delimiters.",
-    ),
-    replacement: type("string").describe(
-      "Replacement string. Supports backreferences (`$1`, `$2`, `$&` for full match, `$'`/`$\\`` for surrounding text).",
-    ),
-    "flags?": type("string").describe(
-      'Regex flags (default `"g"`). The `g` flag is always active — omitting it is equivalent to passing `"g"`. Combine: `"gi"`, `"gm"`, `"gims"`, etc.',
-    ),
-    "dry_run?": type("boolean").describe(
-      "When `true` (default), no files are modified — returns a preview of changes. Pass `false` to apply. Always preview first to verify scope and intent.",
-    ),
-    "scope?": type("string[]").describe(
-      "Optional list of vault-relative paths or folder prefixes to limit the search. A folder prefix matches any file under it. Omit for vault-wide search.",
-    ),
-  },
-}).describe(
-  "Regex find-and-replace across the vault or a scoped file list. `dry_run` defaults to `true` (preview only); pass `false` to write. Returns files_matched, total_replacements, and up to 5 match previews per file (`line_number: 0` = multi-line match). JavaScript regex, `g` flag always active; patterns with nested quantifiers are rejected.",
+export const searchAndReplaceSchema = lazyToolSchema("search_and_replace", () =>
+  type({
+    name: '"search_and_replace"',
+    arguments: {
+      pattern: type("string>0").describe(
+        "JavaScript regex pattern (passed to `new RegExp(pattern, flags)`). Do not include surrounding `/` delimiters.",
+      ),
+      replacement: type("string").describe(
+        "Replacement string. Supports backreferences (`$1`, `$2`, `$&` for full match, `$'`/`$\\`` for surrounding text).",
+      ),
+      "flags?": type("string").describe(
+        'Regex flags (default `"g"`). The `g` flag is always active — omitting it is equivalent to passing `"g"`. Combine: `"gi"`, `"gm"`, `"gims"`, etc.',
+      ),
+      "dry_run?": type("boolean").describe(
+        "When `true` (default), no files are modified — returns a preview of changes. Pass `false` to apply. Always preview first to verify scope and intent.",
+      ),
+      "scope?": type("string[]").describe(
+        "Optional list of vault-relative paths or folder prefixes to limit the search. A folder prefix matches any file under it. Omit for vault-wide search.",
+      ),
+    },
+  }).describe(
+    "Regex find-and-replace across the vault or a scoped file list. `dry_run` defaults to `true` (preview only); pass `false` to write. Returns files_matched, total_replacements, and up to 5 match previews per file (`line_number: 0` = multi-line match). JavaScript regex, `g` flag always active; patterns with nested quantifiers are rejected.",
+  ),
 );
 
 export type SearchAndReplaceContext = {

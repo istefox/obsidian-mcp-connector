@@ -31,10 +31,10 @@ async function run(args: Record<string, unknown>) {
 
 describe("update_note_properties", () => {
   test("schema: name, typed set values, string[] remove", () => {
-    expect(updateNotePropertiesSchema.get("name").toString()).toContain(
-      "update_note_properties",
-    );
-    const args = updateNotePropertiesSchema.get("arguments");
+    expect(
+      updateNotePropertiesSchema.schema().get("name").toString(),
+    ).toContain("update_note_properties");
+    const args = updateNotePropertiesSchema.schema().get("arguments");
     expect(
       args.assert({
         path: "n.md",

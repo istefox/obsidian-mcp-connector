@@ -1,16 +1,21 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { parseCanvas, type CanvasNode } from "../services/canvasDocument";
 import { errorJson, successJson } from "../services/responseBuilders";
 
-export const getCanvasSchema = type({
-  name: '"get_canvas"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the .canvas file."),
-  },
-}).describe(
-  "Reads a canvas file and returns its nodes and edges as structured JSON.",
+export const getCanvasSchema = lazyToolSchema("get_canvas", () =>
+  type({
+    name: '"get_canvas"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path to the .canvas file.",
+      ),
+    },
+  }).describe(
+    "Reads a canvas file and returns its nodes and edges as structured JSON.",
+  ),
 );
 
 export type GetCanvasContext = {

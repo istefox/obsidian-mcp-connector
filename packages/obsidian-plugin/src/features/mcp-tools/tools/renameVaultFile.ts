@@ -1,21 +1,24 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { fsErrorMessage } from "../services/fsErrorMessage";
 import { errorJson } from "../services/responseBuilders";
 import type { App, TAbstractFile } from "obsidian";
 import { withVaultWriteLock } from "$/features/mcp-tools/services/vaultWriteLock";
 
-export const renameVaultFileSchema = type({
-  name: '"rename_vault_file"',
-  arguments: {
-    from: type("string>0").describe(
-      "Vault-relative path of the source file, including extension (e.g. 'Notes/old.md').",
-    ),
-    to: type("string>0").describe(
-      "Vault-relative destination path, including extension (e.g. 'Notes/new.md'). Parent directory must already exist — missing ancestors are NOT auto-created.",
-    ),
-  },
-}).describe(
-  "Renames or moves a vault file or folder via app.fileManager.renameFile, preserving link integrity (wikilinks, markdown links, embeds, and frontmatter aliases referencing the file are rewritten across the vault). Source must exist, destination must not exist, destination parent directory must already exist.",
+export const renameVaultFileSchema = lazyToolSchema("rename_vault_file", () =>
+  type({
+    name: '"rename_vault_file"',
+    arguments: {
+      from: type("string>0").describe(
+        "Vault-relative path of the source file, including extension (e.g. 'Notes/old.md').",
+      ),
+      to: type("string>0").describe(
+        "Vault-relative destination path, including extension (e.g. 'Notes/new.md'). Parent directory must already exist — missing ancestors are NOT auto-created.",
+      ),
+    },
+  }).describe(
+    "Renames or moves a vault file or folder via app.fileManager.renameFile, preserving link integrity (wikilinks, markdown links, embeds, and frontmatter aliases referencing the file are rewritten across the vault). Source must exist, destination must not exist, destination parent directory must already exist.",
+  ),
 );
 
 export type RenameVaultFileContext = {

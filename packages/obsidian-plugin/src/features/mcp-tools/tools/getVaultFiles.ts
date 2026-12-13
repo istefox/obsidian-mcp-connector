@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
@@ -6,18 +7,20 @@ import { TEXT_EXTENSIONS, readVaultFileAsJson } from "./getVaultFile";
 
 const MAX_PATHS = 20;
 
-export const getVaultFilesSchema = type({
-  name: '"get_vault_files"',
-  arguments: {
-    paths: type("string[]").describe(
-      `Vault-relative paths to read, 1-${MAX_PATHS} per call. More than ${MAX_PATHS} is rejected.`,
-    ),
-    "format?": type('"text"|"json"').describe(
-      'Applied uniformly to every path. "text" returns raw content; "json" returns content + frontmatter + tags + stat per file (same shape as get_vault_file). Default: text.',
-    ),
-  },
-}).describe(
-  "Reads up to 20 vault text/markdown files in one call, returning one result per input path in the same order. A bad path never fails the whole call: missing files, folders and binary files each produce a per-entry error instead. Binary files are unsupported here regardless of `format` — use get_vault_file for those.",
+export const getVaultFilesSchema = lazyToolSchema("get_vault_files", () =>
+  type({
+    name: '"get_vault_files"',
+    arguments: {
+      paths: type("string[]").describe(
+        `Vault-relative paths to read, 1-${MAX_PATHS} per call. More than ${MAX_PATHS} is rejected.`,
+      ),
+      "format?": type('"text"|"json"').describe(
+        'Applied uniformly to every path. "text" returns raw content; "json" returns content + frontmatter + tags + stat per file (same shape as get_vault_file). Default: text.',
+      ),
+    },
+  }).describe(
+    "Reads up to 20 vault text/markdown files in one call, returning one result per input path in the same order. A bad path never fails the whole call: missing files, folders and binary files each produce a per-entry error instead. Binary files are unsupported here regardless of `format` — use get_vault_file for those.",
+  ),
 );
 
 export type GetVaultFilesContext = {

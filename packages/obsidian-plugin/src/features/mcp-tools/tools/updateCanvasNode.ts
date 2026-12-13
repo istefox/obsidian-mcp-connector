@@ -1,38 +1,43 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { parseCanvas, serializeCanvas } from "../services/canvasDocument";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 
-export const updateCanvasNodeSchema = type({
-  name: '"update_canvas_node"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the .canvas file."),
-    nodeId: type("string>0").describe(
-      "Id of the node to change, as returned by `get_canvas`.",
-    ),
-    "text?": type("string").describe("New content. `text` nodes only."),
-    "file?": type("string>0").describe(
-      "New embedded file, vault-relative; must exist. `file` nodes only.",
-    ),
-    "subpath?": type("string | null").describe(
-      "New heading/block subpath of the embed (`#Heading`, `#^block`); `null` removes it. `file` nodes only.",
-    ),
-    "url?": type("string>0").describe("New URL. `link` nodes only."),
-    "label?": type("string | null").describe(
-      "New label; `null` removes it. `group` nodes only.",
-    ),
-    "color?": type("string | null").describe(
-      'Canvas color: a preset "1"-"6" or a hex string; `null` removes the color. Any node type.',
-    ),
-    "x?": "number",
-    "y?": "number",
-    "width?": "number>0",
-    "height?": "number>0",
-  },
-}).describe(
-  "Changes one existing canvas node in place: content (`text`, `file`/`subpath`, `url` or `label`, by node type), `color`, position and size. Only the fields passed change; id, type and edges are kept. A content field foreign to the node's type is refused. Atomic write. Returns the node after the change.",
+export const updateCanvasNodeSchema = lazyToolSchema("update_canvas_node", () =>
+  type({
+    name: '"update_canvas_node"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path to the .canvas file.",
+      ),
+      nodeId: type("string>0").describe(
+        "Id of the node to change, as returned by `get_canvas`.",
+      ),
+      "text?": type("string").describe("New content. `text` nodes only."),
+      "file?": type("string>0").describe(
+        "New embedded file, vault-relative; must exist. `file` nodes only.",
+      ),
+      "subpath?": type("string | null").describe(
+        "New heading/block subpath of the embed (`#Heading`, `#^block`); `null` removes it. `file` nodes only.",
+      ),
+      "url?": type("string>0").describe("New URL. `link` nodes only."),
+      "label?": type("string | null").describe(
+        "New label; `null` removes it. `group` nodes only.",
+      ),
+      "color?": type("string | null").describe(
+        'Canvas color: a preset "1"-"6" or a hex string; `null` removes the color. Any node type.',
+      ),
+      "x?": "number",
+      "y?": "number",
+      "width?": "number>0",
+      "height?": "number>0",
+    },
+  }).describe(
+    "Changes one existing canvas node in place: content (`text`, `file`/`subpath`, `url` or `label`, by node type), `color`, position and size. Only the fields passed change; id, type and edges are kept. A content field foreign to the node's type is refused. Atomic write. Returns the node after the change.",
+  ),
 );
 
 export type UpdateCanvasNodeContext = {

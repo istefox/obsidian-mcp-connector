@@ -1,17 +1,22 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 
-export const listVaultFilesSchema = type({
-  name: '"list_vault_files"',
-  arguments: {
-    "directory?": type("string").describe(
-      "Optional vault-relative directory prefix. Empty/omitted = vault root (all files).",
-    ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Lists vault files, optionally filtered by directory prefix. Returns an array of vault-relative paths.",
+export const listVaultFilesSchema = lazyToolSchema("list_vault_files", () =>
+  type({
+    name: '"list_vault_files"',
+    arguments: {
+      "directory?": type("string").describe(
+        "Optional vault-relative directory prefix. Empty/omitted = vault root (all files).",
+      ),
+      "limit?": type("number>0").describe(
+        "Max results returned (default 200).",
+      ),
+    },
+  }).describe(
+    "Lists vault files, optionally filtered by directory prefix. Returns an array of vault-relative paths.",
+  ),
 );
 
 export type ListVaultFilesContext = {

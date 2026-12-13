@@ -1,19 +1,24 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 
-export const showFileInObsidianSchema = type({
-  name: '"show_file_in_obsidian"',
-  arguments: {
-    filename: type("string>0").describe(
-      "Vault-relative path (e.g. 'Notes/foo.md') of an existing file.",
+export const showFileInObsidianSchema = lazyToolSchema(
+  "show_file_in_obsidian",
+  () =>
+    type({
+      name: '"show_file_in_obsidian"',
+      arguments: {
+        filename: type("string>0").describe(
+          "Vault-relative path (e.g. 'Notes/foo.md') of an existing file.",
+        ),
+        "newLeaf?": type("boolean").describe(
+          "Open in a new leaf (split) instead of the active one. Default false.",
+        ),
+      },
+    }).describe(
+      "Opens an existing file in the Obsidian UI, optionally in a new leaf (split). Read-only: a missing file is a file_not_found error. To open a new note, create it with create_vault_file first.",
     ),
-    "newLeaf?": type("boolean").describe(
-      "Open in a new leaf (split) instead of the active one. Default false.",
-    ),
-  },
-}).describe(
-  "Opens an existing file in the Obsidian UI, optionally in a new leaf (split). Read-only: a missing file is a file_not_found error. To open a new note, create it with create_vault_file first.",
 );
 
 export type ShowFileInObsidianContext = {
