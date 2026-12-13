@@ -585,6 +585,14 @@ export async function wireSemanticSearch(
     // building already, so a search in that window answers
     // index_building rather than "not built, click Rebuild".
     const _queuedRebuilds = new Set<string>();
+    // Stores found stale at this start and not yet rebuilt. Their rebuild
+    // replaces them (prune, migration, rewrite), so it starts only once
+    // the rebuild owed is recorded on disk, whoever starts it: the start
+    // itself, a provider switch or the Rebuild button. A current store
+    // needs no record: its build resumes from its own checkpoint.
+    const _staleStores = new Set<string>(
+      staleProviderKeys.filter((k) => k !== "native-minilm-l6-v2"),
+    );
     state.isRebuildingFor = (providerKey: string) =>
       _rebuildingProviders.has(providerKey) || _queuedRebuilds.has(providerKey);
     state.dlcRebuildErrors = _rebuildErrors;
@@ -611,10 +619,31 @@ export async function wireSemanticSearch(
         state.dlcIndexers?.set(providerKey, dlcIndexer);
       }
 
-      const work = existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      const begin = () =>
+        existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      const work: Promise<boolean> = _staleStores.has(providerKey)
+        ? ensurePendingRebuild(ssAdapter, embeddingsBaseDir, providerKey).then(
+            async () => {
+              if (closed) return false;
+              await begin();
+              return true;
+            },
+            (err: unknown) => {
+              // Not started, so not kept: a later attempt starts it afresh.
+              if (
+                !existing &&
+                state.dlcIndexers?.get(providerKey) === dlcIndexer
+              ) {
+                state.dlcIndexers.delete(providerKey);
+              }
+              throw err;
+            },
+          )
+        : begin().then(() => true);
 
       work
-        .then(() => {
+        .then((ran) => {
+          if (!ran) return;
           // A rebuild that stop() cut short returns as if it had finished.
           // Only teardown stops a DLC indexer, so a closed wiring means the
           // index is partial: leave it unready and the banner up, and touch
@@ -624,6 +653,7 @@ export async function wireSemanticSearch(
             const dlcStore = registry.storeFor(providerKey, ep.dimensions);
             await dlcStore.flush();
             // The rebuild owed since a discard is now on disk.
+            _staleStores.delete(providerKey);
             await ssAdapter
               .remove(rebuildPendingPath(embeddingsBaseDir, providerKey))
               .catch(() => {});
@@ -719,36 +749,9 @@ export async function wireSemanticSearch(
         rebuildPendingKeys.includes(activeRegistryKey))
     ) {
       _queuedRebuilds.add(activeRegistryKey);
-      const stale = staleProviderKeys.includes(activeRegistryKey);
       plugin.app.workspace.onLayoutReady(() => {
-        // A stale store is replaced by the rebuild (prune, migration,
-        // rewrite). Record the rebuild owed first: if the start could not,
-        // try again now, and leave the old store intact if it still fails,
-        // so a crash cannot lose both the old index and the resume.
-        const recorded = stale
-          ? recordPendingRebuild(
-              ssAdapter,
-              embeddingsBaseDir,
-              activeRegistryKey,
-            )
-          : Promise.resolve();
-        recorded
-          .then(() => {
-            _queuedRebuilds.delete(activeRegistryKey);
-            state.startRebuildFor?.(activeRegistryKey);
-          })
-          .catch((err: unknown) => {
-            _queuedRebuilds.delete(activeRegistryKey);
-            const message = err instanceof Error ? err.message : String(err);
-            _rebuildErrors.set(activeRegistryKey, message);
-            logger.warn(
-              "semantic-search: stale index kept, rebuild not started",
-              {
-                providerKey: activeRegistryKey,
-                error: message,
-              },
-            );
-          });
+        _queuedRebuilds.delete(activeRegistryKey);
+        state.startRebuildFor?.(activeRegistryKey);
       });
     }
 
@@ -889,6 +892,21 @@ export async function purgeExcludedFromStores(
  * Write {@link rebuildPendingPath} and check it landed. Throws when it
  * did not, so the caller can leave the store untouched.
  */
+/**
+ * {@link recordPendingRebuild} unless the marker is already on disk: a
+ * record that exists is not put at risk by writing it again.
+ */
+export async function ensurePendingRebuild(
+  adapter: VaultAdapter,
+  baseDir: string,
+  key: string,
+): Promise<void> {
+  const present = await adapter
+    .exists(rebuildPendingPath(baseDir, key))
+    .catch(() => false);
+  if (!present) await recordPendingRebuild(adapter, baseDir, key);
+}
+
 export async function recordPendingRebuild(
   adapter: VaultAdapter,
   baseDir: string,

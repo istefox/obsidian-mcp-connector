@@ -1266,6 +1266,78 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
     }
   });
 
+  test("a manual rebuild of a stale index whose intent cannot be recorded leaves it intact too (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    addNotes("A");
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const meta = `${BASE}/${E5}/embeddings.meta.json`;
+    const seeded = h.mem.files.get(meta);
+    const write = h.mem.adapter.write;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5)) {
+        throw new Error("transient I/O writing rebuild.pending");
+      }
+      await write(path, data);
+    };
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        // The Rebuild button goes through the same guard as the start.
+        state.startRebuildFor!(E5);
+        await turn();
+        await until(() => !state.isRebuildingFor!(E5));
+        expect(h.mem.files.get(meta)).toBe(seeded);
+        expect(model.embedded).toHaveLength(0);
+        expect(state.dlcRebuildErrors?.get(E5)).toContain("rebuild");
+        expect(state.registry!.isReady(E5)).toBe(false);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
+  test("a rebuild intent already on disk is not written again before the rebuild (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    addNotes("A");
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const write = h.mem.adapter.write;
+    let markerWrites = 0;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5) && ++markerWrites > 1) {
+        throw new Error("transient I/O rewriting rebuild.pending");
+      }
+      await write(path, data);
+    };
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(true);
+        h.ready();
+        await until(() => state.registry!.isReady(E5));
+        expect(state.registry!.isReady(E5)).toBe(true);
+        expect(model.embedded).toHaveLength(1);
+        expect(markerWrites).toBe(1);
+        expect(state.dlcRebuildErrors?.get(E5)).toBeUndefined();
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
   test("the rebuild intent is cleared once that rebuild has finished (#680)", async () => {
     const h = host({ semanticSearch: { provider: "embedding-gemma" } });
     addNotes("A");
