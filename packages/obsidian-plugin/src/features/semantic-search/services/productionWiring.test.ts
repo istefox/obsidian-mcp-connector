@@ -1198,6 +1198,38 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
     }
   });
 
+  test("a stale index whose rebuild intent could not be recorded is kept, and discarded at a later start (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const meta = `${BASE}/${E5}/embeddings.meta.json`;
+    const write = h.mem.adapter.write;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5)) {
+        throw new Error("transient I/O writing rebuild.pending");
+      }
+      await write(path, data);
+    };
+    h.holdLayout();
+    const first = (await wireSemanticSearch(h.plugin))!;
+    // Nothing on disk records the owed rebuild: the old store stays, so
+    // the next start still sees it as stale instead of as never built.
+    expect(h.mem.files.has(meta)).toBe(true);
+    expect(first.registry!.isReady(E5)).toBe(false);
+    await first.teardown();
+
+    h.mem.adapter.write = write;
+    h.holdLayout();
+    const second = (await wireSemanticSearch(h.plugin))!;
+    try {
+      expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(true);
+      expect(h.mem.files.has(meta)).toBe(false);
+      expect(second.isRebuildingFor?.(E5)).toBe(true);
+    } finally {
+      await second.teardown();
+    }
+  });
+
   test("the rebuild intent is cleared once that rebuild has finished (#680)", async () => {
     const h = host({ semanticSearch: { provider: "embedding-gemma" } });
     addNotes("A");

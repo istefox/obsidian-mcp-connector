@@ -904,15 +904,26 @@ export async function probeAndWipeStaleStores(
     // Record the owed rebuild before discarding anything, so a restart
     // in between cannot lose it. The native index needs none: its
     // indexer starts on the first search whatever the store holds.
+    // If that record cannot be written, keep the stale store: it is not
+    // served (it is not marked ready), and the next start finds it
+    // stale again and retries, where a wipe would leave it "never built".
     if (key !== "native-minilm-l6-v2") {
+      const pending = rebuildPendingPath(baseDir, key);
       try {
         await adapter.mkdir(dirPath);
-        await adapter.write(rebuildPendingPath(baseDir, key), "");
+        await adapter.write(pending, "");
+        if (!(await adapter.exists(pending))) {
+          throw new Error("the rebuild marker is missing after its write");
+        }
       } catch (err) {
-        logger.warn("semantic-search: failed to record a pending rebuild", {
-          dir: dirPath,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        logger.warn(
+          "semantic-search: failed to record a pending rebuild, stale index kept",
+          {
+            dir: dirPath,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        continue;
       }
     }
     try {
