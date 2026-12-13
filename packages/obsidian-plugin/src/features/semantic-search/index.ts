@@ -183,6 +183,16 @@ export type SemanticSearchState = {
    */
   isRebuildingFor?: ((providerKey: string) => boolean) | null;
   /**
+   * Settles once the last `startRebuildFor` for this providerKey has
+   * passed its pre-flight: the message of the refusal when the rebuild a
+   * stale index owes could not be recorded and nothing started (#680),
+   * otherwise null. It does not wait for the build, so it never reports
+   * a failure the build itself meets later.
+   */
+  rebuildStartRefusal?:
+    | ((providerKey: string) => Promise<string | null>)
+    | null;
+  /**
    * Message of the last failed `startRebuildFor` build per providerKey,
    * cleared when a new build for that key starts. Surfaced in the
    * settings banner so a failed build does not look like a silent one.

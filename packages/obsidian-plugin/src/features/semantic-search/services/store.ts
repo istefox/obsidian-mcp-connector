@@ -118,6 +118,15 @@ export type EmbeddingStoreOpts = {
    * existed reads as.
    */
   vectorRevision?: number;
+  /**
+   * Awaited before init() discards records written under another format
+   * version or vector revision; a throw leaves the store uninitialized
+   * and its files untouched, and init() rethrows it. Whatever loads the
+   * store first (a rebuild, a purge, a live edit) goes through here, so
+   * the owner can record the rebuild that discard makes owed once, at
+   * the one place it happens, instead of at every caller (#680).
+   */
+  beforeVersionDiscard?: () => Promise<void>;
 };
 
 export type StoreProbe = {
@@ -320,6 +329,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
         this.opts.binPath,
         this.opts.indexPath,
       );
+      if (outcome === "version-mismatch") await this.allowVersionDiscard();
       this.initialized = true;
       if (outcome === "version-mismatch" || outcome === "unreadable") {
         this.markAllSegmentsDirty();
@@ -357,6 +367,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       if (outcome !== "ok") this.dirtySegments.add(seg);
     }
     if (anyVersionMismatch) {
+      await this.allowVersionDiscard();
       // Segments are always written together under one FORMAT_VERSION;
       // a mismatch means a plugin upgrade with incompatible hashes —
       // same clean re-index the single-pair layout performed.
@@ -366,6 +377,23 @@ class EmbeddingStoreImpl implements EmbeddingStore {
     }
     this.initialized = true;
     await this.loadMtimes();
+  }
+
+  /**
+   * Run {@link EmbeddingStoreOpts.beforeVersionDiscard}. On a throw,
+   * drop whatever the load put in memory, so a later init() starts over
+   * from the files this one left untouched.
+   */
+  private async allowVersionDiscard(): Promise<void> {
+    if (!this.opts.beforeVersionDiscard) return;
+    try {
+      await this.opts.beforeVersionDiscard();
+    } catch (err) {
+      this.records.clear();
+      this.fileIndex.clear();
+      this.dirtySegments.clear();
+      throw err;
+    }
   }
 
   /**

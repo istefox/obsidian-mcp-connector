@@ -259,7 +259,19 @@ export async function wireSemanticSearch(
   // data sits in RAM for providers that may never be queried this
   // session. Stores init lazily on first indexer/search use.
   const embeddingsBaseDir = `${pluginDir}/embeddings`;
-  const registry = createEmbeddingStoreRegistry(ssAdapter, embeddingsBaseDir);
+  // Loading a store an older revision wrote discards its records, and the
+  // next flush writes it back empty: whatever loads it first (a rebuild,
+  // the hidden-folder purge, a live edit) records the rebuild owed before
+  // that, or loads nothing (#680). The native index needs no record, as
+  // at startup: its indexer runs on the first search whatever it holds.
+  const registry = createEmbeddingStoreRegistry(
+    ssAdapter,
+    embeddingsBaseDir,
+    (key) =>
+      key === "native-minilm-l6-v2"
+        ? Promise.resolve()
+        : ensurePendingRebuild(ssAdapter, embeddingsBaseDir, key),
+  );
   const {
     staleKeys: staleProviderKeys,
     outdatedVectorKeys,
@@ -596,6 +608,11 @@ export async function wireSemanticSearch(
     state.isRebuildingFor = (providerKey: string) =>
       _rebuildingProviders.has(providerKey) || _queuedRebuilds.has(providerKey);
     state.dlcRebuildErrors = _rebuildErrors;
+    // Per provider, the pre-flight of the last rebuild started: the
+    // refusal message, or null once it is under way.
+    const _rebuildPreflights = new Map<string, Promise<string | null>>();
+    state.rebuildStartRefusal = (providerKey: string) =>
+      _rebuildPreflights.get(providerKey) ?? Promise.resolve(null);
     state.startRebuildFor = (providerKey: string) => {
       // After teardown nothing may build or start an indexer: it would
       // be untracked and keep receiving vault events.
@@ -621,8 +638,21 @@ export async function wireSemanticSearch(
 
       const begin = () =>
         existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
-      const work: Promise<boolean> = _staleStores.has(providerKey)
-        ? ensurePendingRebuild(ssAdapter, embeddingsBaseDir, providerKey).then(
+      const recorded = _staleStores.has(providerKey)
+        ? ensurePendingRebuild(ssAdapter, embeddingsBaseDir, providerKey)
+        : null;
+      _rebuildPreflights.set(
+        providerKey,
+        recorded
+          ? recorded.then(
+              () => null,
+              (err: unknown) =>
+                err instanceof Error ? err.message : String(err),
+            )
+          : Promise.resolve(null),
+      );
+      const work: Promise<boolean> = recorded
+        ? recorded.then(
             async () => {
               if (closed) return false;
               await begin();
@@ -868,13 +898,28 @@ export async function purgeExcludedFromStores(
 ): Promise<number> {
   if (policy.isEmpty) return 0;
   let removed = 0;
+  const failures: string[] = [];
   for (const key of ALL_PROVIDER_KEYS) {
     const store = registry.storeFor(key, PROVIDER_DIMS[key]);
     // Skip a store that is empty in memory AND absent on disk: probing
     // is a sidecar read, while initializing would pull the whole bin of
     // a provider this vault may never have used.
     if (store.size() === 0 && (await store.probe()) === null) continue;
-    removed += await store.purge((path) => policy.isExcluded(path));
+    // One index that cannot be purged (a stale one whose rebuild cannot
+    // be recorded, #680) does not keep the others holding the hidden
+    // notes: purge the rest, then report it where the user clicked.
+    try {
+      removed += await store.purge((path) => policy.isExcluded(path));
+    } catch (err) {
+      failures.push(
+        `${key}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(
+      `hidden folders could not be removed from every semantic index (${failures.join("; ")})`,
+    );
   }
   return removed;
 }

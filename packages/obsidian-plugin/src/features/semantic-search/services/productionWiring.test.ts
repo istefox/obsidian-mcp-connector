@@ -16,6 +16,7 @@ import { createEmbeddingGemmaProvider } from "./embeddingGemmaProvider";
 import { applySettings } from "..";
 import type { SemanticIndexer } from "./indexer";
 import {
+  createEmbeddingStore,
   FORMAT_VERSION,
   type EmbeddingRecord,
   type VaultAdapter,
@@ -1300,6 +1301,157 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
       }
     } finally {
       h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
+  test("a manual rebuild refused for want of a record reports the refusal to its caller, a started one reports none (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    addNotes("A");
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const restoreWrites = failMarkerWrites(h);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        state.startRebuildFor!(E5);
+        // Settles on the record, not on the build.
+        expect(await state.rebuildStartRefusal!(E5)).toContain(
+          "could not record the rebuild",
+        );
+        await until(() => !state.isRebuildingFor!(E5));
+        restoreWrites();
+        state.startRebuildFor!(E5);
+        expect(await state.rebuildStartRefusal!(E5)).toBeNull();
+        await until(() => state.registry!.isReady(E5));
+        expect(state.registry!.isReady(E5)).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  /** An E5 store at vector revision 0 holding A and Private/B, as a pre-#680 build left it. */
+  async function seedOldE5WithHidden(h: ReturnType<typeof host>) {
+    const E5 = "multilingual-e5-base";
+    const old = createEmbeddingStore({
+      adapter: h.mem.adapter,
+      binPath: `${BASE}/${E5}/embeddings.bin`,
+      indexPath: `${BASE}/${E5}/embeddings.index.json`,
+      vectorDim: 768,
+      vectorRevision: 0,
+    });
+    const rec = (filePath: string): EmbeddingRecord => ({
+      chunkId: `${filePath}#0`,
+      contentHash: "old",
+      filePath,
+      offset: 0,
+      heading: null,
+      vector: new Float32Array(768),
+    });
+    await old.upsert([rec("A.md"), rec("Private/B.md")]);
+    old.setMtime("A.md", 100);
+    old.setMtime("Private/B.md", 101);
+    await old.close();
+  }
+
+  function failMarkerWrites(h: ReturnType<typeof host>) {
+    const E5 = "multilingual-e5-base";
+    const write = h.mem.adapter.write;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5)) {
+        throw new Error("transient I/O writing rebuild.pending");
+      }
+      await write(path, data);
+    };
+    return () => {
+      h.mem.adapter.write = write;
+    };
+  }
+
+  test("hiding a folder does not discard a stale index whose rebuild cannot be recorded (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const settings = {
+      semanticSearch: { provider: "multilingual-e5-base" },
+      mcpTools: { excludedFolders: ["Private"] },
+    };
+    const h = host(settings);
+    addNotes("A", "Private/B");
+    await seedOldE5WithHidden(h);
+    const meta = `${BASE}/${E5}/embeddings.meta.json`;
+    const seeded = h.mem.files.get(meta);
+    failMarkerWrites(h);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        // The purge would load the stale store, which discards its records
+        // and rewrites it empty at the new revision: with no rebuild on
+        // record, that loses the index and its rebuild. The click fails
+        // loudly instead, and the store stays as it was.
+        await expect(state.purgeExcludedFolders!()).rejects.toThrow(
+          /Multilingual E5|multilingual-e5-base/,
+        );
+        expect(h.mem.files.get(meta)).toBe(seeded);
+        expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(false);
+        expect(model.embedded).toHaveLength(0);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("hiding a folder in a stale index records its rebuild first, so the next start rebuilds it (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const settings = {
+      semanticSearch: { provider: "multilingual-e5-base" },
+      mcpTools: { excludedFolders: ["Private"] },
+    };
+    const h = host(settings);
+    addNotes("A", "Private/B");
+    await seedOldE5WithHidden(h);
+    const restoreWrites = failMarkerWrites(h);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        // The disk recovers before the user hides the folder.
+        restoreWrites();
+        await state.purgeExcludedFolders!();
+        expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+      // Next session: the record makes the start rebuild the index.
+      const next = host(settings);
+      for (const [k, v] of h.mem.files) next.mem.files.set(k, v);
+      for (const [k, v] of h.mem.bins) next.mem.bins.set(k, v.slice(0));
+      addNotes("A", "Private/B");
+      const revived = (await wireSemanticSearch(next.plugin))!;
+      try {
+        await until(() => revived.registry!.isReady(E5));
+        expect(revived.registry!.isReady(E5)).toBe(true);
+        const store = revived.registry!.storeFor(E5, 768);
+        expect(store.hasRecords("A.md")).toBe(true);
+        expect(store.hasRecords("Private/B.md")).toBe(false);
+      } finally {
+        await revived.teardown();
+      }
+    } finally {
       model.restore();
     }
   });

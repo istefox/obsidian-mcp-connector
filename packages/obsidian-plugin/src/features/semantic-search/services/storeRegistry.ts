@@ -44,6 +44,7 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
   constructor(
     private adapter: VaultAdapter,
     private baseDir: string,
+    private beforeVersionDiscard?: (providerKey: string) => Promise<void>,
   ) {}
 
   storeFor(providerKey: string, vectorDim: number): EmbeddingStore {
@@ -55,6 +56,9 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
       indexPath: `${this.baseDir}/${providerKey}/embeddings.index.json`,
       vectorDim,
       vectorRevision: vectorRevisionFor(providerKey),
+      beforeVersionDiscard: this.beforeVersionDiscard
+        ? () => this.beforeVersionDiscard!(providerKey)
+        : undefined,
     });
     this.stores.set(providerKey, store);
     return store;
@@ -82,11 +86,17 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
   }
 }
 
+/**
+ * `beforeVersionDiscard` runs before a store of this registry discards
+ * records an older format or vector revision wrote (see
+ * `EmbeddingStoreOpts.beforeVersionDiscard`).
+ */
 export function createEmbeddingStoreRegistry(
   adapter: VaultAdapter,
   baseDir: string,
+  beforeVersionDiscard?: (providerKey: string) => Promise<void>,
 ): EmbeddingStoreRegistry {
-  return new EmbeddingStoreRegistryImpl(adapter, baseDir);
+  return new EmbeddingStoreRegistryImpl(adapter, baseDir, beforeVersionDiscard);
 }
 
 /**

@@ -3,6 +3,7 @@
   import { Notice } from "obsidian";
   import { onDestroy, onMount } from "svelte";
   import { applySettings } from "../index";
+  import { rebuildStartNotice } from "../services/rebuildStartNotice";
   import {
     DEFAULT_SEMANTIC_SETTINGS,
     type SemanticSearchSettings,
@@ -148,9 +149,17 @@
       new Notice("Rebuild not available yet — reload Obsidian.");
       return;
     }
-    const label = PROVIDER_META[pendingProvider]?.label ?? pendingProvider;
-    state.startRebuildFor(pendingProvider);
+    const key = pendingProvider;
+    const label = PROVIDER_META[key]?.label ?? key;
+    state.startRebuildFor(key);
     refreshStatus();
+    const refusal = (await state.rebuildStartRefusal?.(key)) ?? null;
+    if (refusal !== null) {
+      // Refused before it started (#680): the banner shows the error.
+      refreshStatus();
+      new Notice(`Could not rebuild the ${label} index: ${refusal}`);
+      return;
+    }
     new Notice(
       pendingBuilding
         ? `Building ${label} index in background…`
@@ -180,7 +189,16 @@
       }
       state.startRebuildFor(dlcProviderKey);
       refreshStatus();
-      new Notice("Rebuilding index in background…");
+      // A stale index whose rebuild cannot be recorded is refused (#680):
+      // say so here, where the user clicked, not "rebuilding".
+      new Notice(
+        await rebuildStartNotice(
+          state,
+          dlcProviderKey,
+          PROVIDER_META[dlcProviderKey]?.label ?? dlcProviderKey,
+        ),
+      );
+      refreshStatus();
       return;
     }
 
