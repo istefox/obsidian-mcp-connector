@@ -3,6 +3,9 @@
  * server: LM Studio, llama.cpp's server, Ollama's OpenAI shim,
  * text-embeddings-inference.
  *
+ * Design decisions: ADR-0037 (store key, client-side normalization,
+ * query-only prompting, request size limits).
+ *
  * Why this exists alongside the bundled ONNX providers: the bundled
  * ones are capped by what runs acceptably inside the Electron renderer
  * (MiniLM 384d, EmbeddingGemma 300M 768d). A GPU-backed server on the
@@ -100,6 +103,30 @@ export function isLoopbackUrl(url: string): boolean {
   if (host === "localhost" || host.endsWith(".localhost")) return true;
   if (host === "[::1]" || host === "::1") return true;
   return /^127(\.\d{1,3}){3}$/.test(host);
+}
+
+/**
+ * Where a configured endpoint sends the notes, for the settings notice:
+ * - `"local"`: this machine (see {@link isLoopbackUrl});
+ * - `"encrypted"`: another machine over `https://`;
+ * - `"unencrypted"`: another machine over plain `http://`, so the note
+ *   text and the bearer token cross the network in clear text;
+ * - `"invalid"`: not a URL the provider can call.
+ */
+export function endpointExposure(
+  url: string,
+): "local" | "encrypted" | "unencrypted" | "invalid" {
+  let protocol: string;
+  try {
+    protocol = new URL(resolveEndpoint(url, "embeddings")).protocol;
+  } catch {
+    return "invalid";
+  }
+  // "localhost:1234" parses, with "localhost:" as its scheme; the
+  // transport refuses every scheme but these two, and so does this.
+  if (protocol !== "http:" && protocol !== "https:") return "invalid";
+  if (isLoopbackUrl(url)) return "local";
+  return protocol === "https:" ? "encrypted" : "unencrypted";
 }
 
 function authHeaders(apiKey: string): Record<string, string> {

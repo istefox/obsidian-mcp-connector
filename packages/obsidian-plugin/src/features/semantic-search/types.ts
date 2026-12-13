@@ -309,7 +309,7 @@ export function remoteEndpointIdentity(baseUrl: string): string {
  *
  * The slug is for a human reading the embeddings folder; it is lossy
  * (case folded, punctuation collapsed, cut at 40), so it is decoration,
- * never the identity.
+ * never the identity. See ADR-0037.
  */
 export function remoteProviderKey(
   model: string,

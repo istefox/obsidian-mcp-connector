@@ -12,7 +12,7 @@
     type SemanticSearchSettings,
   } from "../types";
   import {
-    isLoopbackUrl,
+    endpointExposure,
     listRemoteModels,
     probeRemoteDimensions,
   } from "../services/remoteEmbeddingProvider";
@@ -441,10 +441,20 @@
       <p class="hint block" role="note">
         This provider sends the text of every note it indexes, and every
         semantic search query, to the server below. Nothing else is sent.
-        {#if remote.baseUrl && !isLoopbackUrl(remote.baseUrl)}
+        {#if remote.baseUrl && endpointExposure(remote.baseUrl) === "unencrypted"}
+          <strong>
+            This address is not on this computer, and plain
+            <code>http://</code> sends your notes and the API key across the
+            network unencrypted.
+          </strong>
+          Use <code>https://</code> for a server on another machine.
+        {:else if remote.baseUrl && endpointExposure(remote.baseUrl) === "encrypted"}
           <strong>
             This address is not on this computer, so your notes leave it.
           </strong>
+        {:else if remote.baseUrl && endpointExposure(remote.baseUrl) === "invalid"}
+          The address must start with <code>http://</code> or
+          <code>https://</code>.
         {:else}
           With a server on <code>localhost</code>, nothing leaves this computer.
         {/if}

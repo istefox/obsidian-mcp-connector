@@ -4,6 +4,7 @@ import type { AddressInfo, Socket } from "node:net";
 import {
   applyRolePrompt,
   createRemoteEmbeddingProvider,
+  endpointExposure,
   isLoopbackUrl,
   nodeHttpRequest,
   listRemoteModels,
@@ -648,6 +649,19 @@ describe("isLoopbackUrl", () => {
     ]) {
       expect(isLoopbackUrl(url)).toBe(false);
     }
+  });
+});
+
+describe("endpointExposure", () => {
+  test("separates this machine, TLS, clear text and unusable addresses", () => {
+    expect(endpointExposure("http://localhost:1234")).toBe("local");
+    expect(endpointExposure("http://127.0.0.1:1234/v1")).toBe("local");
+    expect(endpointExposure("https://localhost:1234")).toBe("local");
+    expect(endpointExposure("https://embed.example.com")).toBe("encrypted");
+    expect(endpointExposure("http://192.168.1.20:1234")).toBe("unencrypted");
+    expect(endpointExposure("HTTP://Embed.Example.com/v1")).toBe("unencrypted");
+    expect(endpointExposure("localhost:1234")).toBe("invalid");
+    expect(endpointExposure("not a url")).toBe("invalid");
   });
 });
 
