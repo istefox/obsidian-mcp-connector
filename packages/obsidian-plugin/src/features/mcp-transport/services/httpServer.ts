@@ -15,6 +15,7 @@ import {
 } from "./requestLog";
 import type { TokenRecord } from "./tokenStore";
 import { bindWithFallback } from "./port";
+import { frameJsonResponses } from "./jsonResponseFraming";
 import { ERROR_CODES, MAX_REQUEST_BODY_BYTES, PORT_RANGE } from "../constants";
 
 export type RequestHandler = (
@@ -66,6 +67,11 @@ export async function startHttpServer(
   config: HttpServerConfig,
 ): Promise<RunningServer> {
   const server = createServer((req, res) => {
+    // A JSON response head can be written before its length is known (the
+    // version 400 below, and both MCP transports), which Node then frames
+    // as chunked. Give every JSON response a Content-Length instead; SSE
+    // passes through untouched (#693).
+    frameJsonResponses(res);
     // The callback body is async because the token list is read per
     // request. The await sits between the socket being accepted and the
     // body being touched, which is safe: no 'data' listener is attached
