@@ -370,7 +370,10 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       // re-derivable (the indexer re-embeds from the vault), so
       // discard and rebuild instead of trusting garbage.
       logger.warn("embedding store was mid-write, discarding and rebuilding");
-      await this.removeSentinel();
+      // The sentinel stays until the first flush has rewritten every
+      // pair and the meta (#694): until then the old meta may still
+      // certify a build these damaged segments no longer hold, and a
+      // second crash must find the store unfinished, not complete.
       this.initialized = true;
       this.markAllSegmentsDirty(); // next flush rewrites clean pairs
       // Discard mtimes too: a sidecar claiming "current" while the
@@ -378,6 +381,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       this.fileMtimes.clear();
       this.mtimeDirty = true;
       this.buildComplete ??= false;
+      this.metaDirty = true;
       return;
     }
 
@@ -491,6 +495,13 @@ class EmbeddingStoreImpl implements EmbeddingStore {
 
   unreadablePaths(): readonly string[] {
     return this.unreadable ?? [];
+  }
+
+  /** Drop paths from the unreadable list: deleted, excluded or read. */
+  private forgetUnreadable(matches: (filePath: string) => boolean): void {
+    if (!this.unreadable?.some(matches)) return;
+    this.unreadable = this.unreadable.filter((p) => !matches(p));
+    this.metaDirty = true;
   }
 
   markBuildIncomplete(): void {
@@ -719,6 +730,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
   async delete(filePath: string): Promise<void> {
     if (!this.initialized) await this.init();
     if (this.fileMtimes.delete(filePath)) this.mtimeDirty = true;
+    this.forgetUnreadable((p) => p === filePath);
     const chunkIds = this.fileIndex.get(filePath);
     if (!chunkIds || chunkIds.size === 0) return;
     for (const chunkId of chunkIds) {
@@ -730,6 +742,10 @@ class EmbeddingStoreImpl implements EmbeddingStore {
 
   async purge(isExcluded: (filePath: string) => boolean): Promise<number> {
     if (!this.initialized) await this.init();
+    // An excluded note leaves the unreadable list too: it is no longer
+    // the index's to read, and its name stays out of the meta sidecar.
+    const unreadableBefore = this.unreadable?.length ?? 0;
+    this.forgetUnreadable(isExcluded);
     // Both maps, not just `fileIndex`: a file that chunked to nothing
     // (an empty note) holds an mtime and no records, and leaving that
     // mtime behind would make the next rebuild skip the file for good
@@ -741,7 +757,12 @@ class EmbeddingStoreImpl implements EmbeddingStore {
     for (const filePath of this.fileMtimes.keys()) {
       if (isExcluded(filePath)) doomed.add(filePath);
     }
-    if (doomed.size === 0) return 0;
+    if (doomed.size === 0) {
+      if ((this.unreadable?.length ?? 0) !== unreadableBefore) {
+        await this.flush();
+      }
+      return 0;
+    }
 
     for (const filePath of doomed) {
       await this.delete(filePath);

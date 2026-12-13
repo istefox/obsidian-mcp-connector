@@ -454,8 +454,12 @@ class LiveIndexerImpl implements SemanticIndexer {
     // runFiles throws on an embedding failure): the store now vouches
     // for the whole vault. A note still in the vault that could not be
     // read (a lock, an I/O error) does not hold the rest hostage: it is
-    // recorded instead, kept without a new mtime so the next pass
-    // retries it, and reported. The caller's flush persists both.
+    // recorded instead and reported. Its old records go: the
+    // certificate covers what this pass read, and serving a version of
+    // a note it could not check would answer with content the note may
+    // no longer hold. Its mtime goes with them, so the next pass reads
+    // it again. The caller's flush persists all of it.
+    for (const path of unreadable) await this.opts.store.delete(path);
     this.opts.store.setUnreadablePaths(unreadable);
     if (unreadable.length > 0) {
       logger.warn("live indexer: rebuildAll could not read some notes", {

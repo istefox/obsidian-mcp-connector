@@ -733,6 +733,42 @@ describe("live indexer", () => {
     expect(own.unreadablePaths()).toEqual([]);
   });
 
+  test("a full pass that cannot read an indexed note drops its old records instead of serving them (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "alpha", "b.md": "bravo" });
+    const { embedder } = fakeEmbeddingProvider();
+    const first = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await first.start();
+    await first.stop();
+    expect(store.hasRecords("b.md")).toBe(true);
+
+    const read = vault.read;
+    vault.read = async (path) => {
+      if (path === "b.md") throw new Error("EBUSY b.md");
+      return read(path);
+    };
+    const next = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await next.rebuildAll();
+    await next.stop();
+    // The certificate covers what the pass read: b.md is out of search
+    // until a later pass reads it, and it is named as unreadable.
+    expect(store.hasRecords("b.md")).toBe(false);
+    expect(store.hasRecords("a.md")).toBe(true);
+    expect(store.unreadablePaths()).toEqual(["b.md"]);
+    expect(store.isBuildComplete()).toBe(true);
+  });
+
   test("a recorded note whose records look current is still read again by the next pass (#694)", async () => {
     const { vault } = makeVault({ "a.md": "alpha" });
     const { embedder } = fakeEmbeddingProvider();

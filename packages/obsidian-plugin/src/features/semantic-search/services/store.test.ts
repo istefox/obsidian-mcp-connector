@@ -324,15 +324,17 @@ describe("embedding store", () => {
     // A fresh store over this inconsistent on-disk state must NOT load
     // the new-bin/old-index pair (which would slice garbage). It
     // discards: records empty, dirty (so the next flush rewrites a
-    // clean pair), sentinel cleaned.
+    // clean pair). The sentinel stays until that flush (#694): a crash
+    // before it must find the store unfinished again.
     const c = createEmbeddingStore(opts);
     await c.init();
     expect(c.size()).toBe(0);
-    expect(await mem.adapter.exists(sentinelPath)).toBe(false);
+    expect(await mem.adapter.exists(sentinelPath)).toBe(true);
 
     // The discard is observable: a flush now rewrites clean (empty)
     // segments even though no upsert happened after init.
     await c.flush();
+    expect(await mem.adapter.exists(sentinelPath)).toBe(false);
     expect(persistedRecords(mem)).toHaveLength(0);
     for (const v of persistedVersions(mem)) expect(v).toBe(FORMAT_VERSION);
   });
@@ -1081,6 +1083,50 @@ describe("embedding store — probe() and meta sidecar", () => {
       expect(probed).toMatchObject({ recordCount: 2, complete: true });
       expect(reopened.size()).toBe(2);
       expect(reopened.hasRecords(second)).toBe(true);
+    });
+
+    test("a note deleted or excluded from the vault leaves the unreadable list at once (#694)", async () => {
+      const mem = makeMemAdapter();
+      const store = makeOn(mem.adapter);
+      await store.init();
+      store.setUnreadablePaths(["gone.md", "private/x.md", "kept.md"]);
+      await store.flush();
+      await store.delete("gone.md");
+      await store.purge((p) => p.startsWith("private/"));
+      expect(store.unreadablePaths()).toEqual(["kept.md"]);
+      await store.flush();
+      const reopened = makeOn(mem.adapter);
+      await reopened.init();
+      expect(reopened.unreadablePaths()).toEqual(["kept.md"]);
+    });
+
+    test("a second crash during recovery cannot revive the certificate of the damaged store (#694)", async () => {
+      const mem = makeMemAdapter();
+      const certified = makeOn(mem.adapter);
+      await certified.init();
+      await certified.upsert([rec2("a.md#0", "a.md"), rec2("q.md#0", "q.md")]);
+      certified.markBuildComplete();
+      await certified.flush();
+      // First crash: the next flush dies while writing a segment index.
+      await certified.delete("q.md");
+      const write = mem.adapter.write.bind(mem.adapter);
+      mem.adapter.write = async (path, data) => {
+        if (SEG_INDEX_RE.test(path)) throw new Error("interrupted write");
+        await write(path, data);
+      };
+      await expect(certified.flush()).rejects.toThrow("interrupted write");
+      mem.adapter.write = write;
+
+      // Recovery opens the store and dies before its first flush.
+      const recovering = makeOn(mem.adapter);
+      await recovering.init();
+      expect(recovering.isBuildComplete()).toBe(false);
+
+      // The next start must still see an unfinished store.
+      const next = makeOn(mem.adapter);
+      expect((await next.probe())?.complete ?? false).toBe(false);
+      await next.init();
+      expect(next.isBuildComplete()).toBe(false);
     });
 
     test("a record added while a flush is writing stays dirty for the next flush", async () => {
