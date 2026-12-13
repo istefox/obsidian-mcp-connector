@@ -275,6 +275,12 @@ async function runFiles<T>(args: {
 class LiveIndexerImpl implements SemanticIndexer {
   private timers = new Map<string, number>();
   private inFlight = new Map<string, Promise<boolean>>();
+  /**
+   * Notes the running full pass could not read. A later successful read
+   * of one (a live edit) takes it out, so the end of the pass does not
+   * drop the records that read has just written.
+   */
+  private passUnreadable: Set<string> | null = null;
   private unsubs: Array<() => void> = [];
   private running = false;
   /**
@@ -407,7 +413,8 @@ class LiveIndexerImpl implements SemanticIndexer {
       force,
     });
     let skipped = 0;
-    const unreadable: string[] = [];
+    const unreadable = new Set<string>();
+    this.passUnreadable = unreadable;
     // Notes the previous pass could not read: always read again.
     const retry = new Set(this.opts.store.unreadablePaths());
     const checkpoint = createRebuildCheckpointer({
@@ -445,10 +452,11 @@ class LiveIndexerImpl implements SemanticIndexer {
           skipped++;
           return false;
         }
-        if (!(await this.processFile(f.path, f.mtime))) unreadable.push(f.path);
+        if (!(await this.processFile(f.path, f.mtime))) unreadable.add(f.path);
         return true;
       },
     });
+    if (this.passUnreadable === unreadable) this.passUnreadable = null;
     if (epoch !== this.epoch) return;
     // Every file of the vault was visited (a stop returned above, and
     // runFiles throws on an embedding failure): the store now vouches
@@ -459,13 +467,15 @@ class LiveIndexerImpl implements SemanticIndexer {
     // a note it could not check would answer with content the note may
     // no longer hold. Its mtime goes with them, so the next pass reads
     // it again. The caller's flush persists all of it.
-    for (const path of unreadable) await this.opts.store.delete(path);
-    this.opts.store.setUnreadablePaths(unreadable);
-    if (unreadable.length > 0) {
+    // A note a live edit has read since is not in the set any more.
+    const unread = [...unreadable];
+    for (const path of unread) await this.opts.store.delete(path);
+    this.opts.store.setUnreadablePaths(unread);
+    if (unread.length > 0) {
       logger.warn("live indexer: rebuildAll could not read some notes", {
         providerKey: this.opts.embedder.providerKey,
-        count: unreadable.length,
-        paths: unreadable.slice(0, 20),
+        count: unread.length,
+        paths: unread.slice(0, 20),
       });
     }
     this.opts.store.markBuildComplete();
@@ -538,6 +548,7 @@ class LiveIndexerImpl implements SemanticIndexer {
     let read: boolean;
     try {
       read = await next;
+      if (read) this.passUnreadable?.delete(path);
       // Schedule a debounced flush so the upsert/delete the file just
       // produced eventually reaches disk. Coalesces bursts.
       this.scheduleFlush();

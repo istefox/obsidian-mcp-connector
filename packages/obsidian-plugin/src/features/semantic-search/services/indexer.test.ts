@@ -769,6 +769,58 @@ describe("live indexer", () => {
     expect(store.isBuildComplete()).toBe(true);
   });
 
+  test("a note the pass could not read but a live edit then indexed keeps its fresh records (#694)", async () => {
+    const { vault, files, emit } = makeVault({
+      "b.md": "bravo",
+      "c.md": "charlie",
+    });
+    const { embedder } = fakeEmbeddingProvider();
+    let parked!: () => void;
+    const parkedAt = new Promise<void>((r) => (parked = r));
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const embed = embedder.embed;
+    embedder.embed = async (texts, role) => {
+      if (texts.some((t) => t.startsWith("charlie"))) {
+        parked();
+        await released;
+      }
+      return embed(texts, role);
+    };
+    const read = vault.read;
+    let failOnce = true;
+    vault.read = async (path) => {
+      if (path === "b.md" && failOnce) {
+        failOnce = false;
+        throw new Error("EBUSY b.md");
+      }
+      return read(path);
+    };
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 5,
+    });
+    const pass = indexer.start();
+    await parkedAt;
+    // The pass has given up on b.md; a live edit now reads it fine.
+    files.set("b.md", "bravo two");
+    emit("modify", "b.md");
+    const end = Date.now() + 2000;
+    while (!store.hasRecords("b.md") && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(store.hasRecords("b.md")).toBe(true);
+    release();
+    await pass;
+    await indexer.stop();
+    expect(store.hasRecords("b.md")).toBe(true);
+    expect(store.unreadablePaths()).toEqual([]);
+    expect(store.isBuildComplete()).toBe(true);
+  });
+
   test("a recorded note whose records look current is still read again by the next pass (#694)", async () => {
     const { vault } = makeVault({ "a.md": "alpha" });
     const { embedder } = fakeEmbeddingProvider();
