@@ -14,9 +14,16 @@ import {
  * are computed on WASM instead of WebGPU, so every stored Gemma vector
  * is replaced. (Revision 1, sentence_embedding on WebGPU, only existed
  * on test builds.)
+ *
+ * multilingual-e5-base 1: vectors are computed on WASM. Its q8 weights
+ * on WebGPU ranked notes at random (#680, ADR-0034). The store does not
+ * record which backend made a vector, so this also replaces indexes
+ * built on machines without WebGPU, which were correct: accepted,
+ * against a format change to tell the two apart.
  */
 export const PROVIDER_VECTOR_REVISION: Readonly<Record<string, number>> = {
   "embedding-gemma-300m": 2,
+  "multilingual-e5-base": 1,
 };
 
 export const vectorRevisionFor = (providerKey: string): number =>

@@ -158,11 +158,38 @@ describe("model downloader — state machine (T13)", () => {
       received = opts;
       return async () => ({ data: new Float32Array(4), dims: [1, 4] });
     };
-    const dtype = { wasm: "q8", webgpu: "q4" };
+    const dtype = { wasm: "q8", webgpu: "fp32" };
     const dl = createModelDownloader({ innerFactory: factory, dtype });
 
     await dl.factory("model");
     expect(received).toEqual({ dtype });
+  });
+
+  test("pins a model with quantized WebGPU weights to WASM (#680)", async () => {
+    let received: unknown;
+    const factory: PipelineFactoryWithProgress = async (_model, _cb, opts) => {
+      received = opts;
+      return async () => ({ data: new Float32Array(4), dims: [1, 4] });
+    };
+    // Multilingual E5 as productionWiring.ts loads it: no backend stated.
+    const dtype = { wasm: "q8", webgpu: "q8" };
+    const dl = createModelDownloader({ innerFactory: factory, dtype });
+
+    await dl.factory("model");
+    expect(received).toEqual({ dtype, backend: "wasm" });
+  });
+
+  test("a model with no dtype gets no load options and no pin", async () => {
+    let received: unknown = "unset";
+    const factory: PipelineFactoryWithProgress = async (_model, _cb, opts) => {
+      received = opts;
+      return async () => ({ data: new Float32Array(4), dims: [1, 4] });
+    };
+    // MiniLM: fp32 on WebGPU by the library's default.
+    const dl = createModelDownloader({ innerFactory: factory });
+
+    await dl.factory("model");
+    expect(received).toBeUndefined();
   });
 
   test("forwards a WASM backend override with the dtype", async () => {

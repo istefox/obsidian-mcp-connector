@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   isIndexableFile,
   probeAndWipeStaleStores,
+  staleStoresNotice,
   purgeExcludedFromStores,
   wireSemanticSearch,
 } from "./productionWiring";
@@ -203,6 +204,49 @@ describe("probeAndWipeStaleStores", () => {
     ).toBe(false);
   });
 
+  test("E5 vectors from before the WASM pin are wiped and named as outdated vectors (#680)", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "native-minilm-l6-v2", FORMAT_VERSION, 5, 0);
+    seedStore(mem, "multilingual-e5-base", FORMAT_VERSION, 9, 0);
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, outdatedVectorKeys, probedCounts } =
+      await probeAndWipeStaleStores(registry, mem.adapter, BASE);
+    expect(vectorRevisionFor("multilingual-e5-base")).toBe(1);
+    // MiniLM never changed backend: its revision stays 0 and it is kept.
+    expect(vectorRevisionFor("native-minilm-l6-v2")).toBe(0);
+    expect(staleKeys).toEqual(["multilingual-e5-base"]);
+    expect(outdatedVectorKeys).toEqual(["multilingual-e5-base"]);
+    expect(probedCounts).toEqual({ "native-minilm-l6-v2": 5 });
+    expect(registry.isReady("multilingual-e5-base")).toBe(false);
+    expect(
+      await mem.adapter.exists(`${BASE}/multilingual-e5-base/embeddings.bin`),
+    ).toBe(false);
+  });
+
+  test("an E5 store at the current revision is kept", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "multilingual-e5-base", FORMAT_VERSION, 9, 1);
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, outdatedVectorKeys, probedCounts } =
+      await probeAndWipeStaleStores(registry, mem.adapter, BASE);
+    expect(staleKeys).toEqual([]);
+    expect(outdatedVectorKeys).toEqual([]);
+    expect(probedCounts).toEqual({ "multilingual-e5-base": 9 });
+  });
+
+  test("a store stale for its layout alone is not an outdated-vector store", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "native-minilm-l6-v2", FORMAT_VERSION - 1, 10);
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, outdatedVectorKeys } = await probeAndWipeStaleStores(
+      registry,
+      mem.adapter,
+      BASE,
+    );
+    expect(staleKeys).toEqual(["native-minilm-l6-v2"]);
+    expect(outdatedVectorKeys).toEqual([]);
+  });
+
   test("a Gemma store at the current revision is kept", async () => {
     const mem = memAdapter();
     seedStore(mem, "embedding-gemma-300m", FORMAT_VERSION, 9);
@@ -214,6 +258,44 @@ describe("probeAndWipeStaleStores", () => {
     );
     expect(staleKeys).toEqual([]);
     expect(probedCounts).toEqual({ "embedding-gemma-300m": 9 });
+  });
+});
+
+describe("staleStoresNotice", () => {
+  const E5_SENTENCE =
+    "The Multilingual E5 index was discarded: on some GPUs its vectors were wrong. Its rebuild runs on the CPU and can take hours on a large vault.";
+
+  test("a layout upgrade keeps the generic sentence", () => {
+    expect(
+      staleStoresNotice(["native-minilm-l6-v2", "embedding-gemma-300m"], []),
+    ).toBe(
+      "MCP Tools: Semantic search index format upgraded (2 providers migrated). Rebuilding automatically.",
+    );
+  });
+
+  test("E5 discarded for its vectors gets its own sentence, and no count", () => {
+    expect(
+      staleStoresNotice(["multilingual-e5-base"], ["multilingual-e5-base"]),
+    ).toBe(`MCP Tools: ${E5_SENTENCE}`);
+  });
+
+  test("E5 with another stale store: both sentences, E5 not counted twice", () => {
+    expect(
+      staleStoresNotice(
+        ["native-minilm-l6-v2", "multilingual-e5-base"],
+        ["multilingual-e5-base"],
+      ),
+    ).toBe(
+      `MCP Tools: Semantic search index format upgraded (1 provider migrated). Rebuilding automatically. ${E5_SENTENCE}`,
+    );
+  });
+
+  test("another provider's outdated vectors do not borrow the E5 sentence", () => {
+    expect(
+      staleStoresNotice(["embedding-gemma-300m"], ["embedding-gemma-300m"]),
+    ).toBe(
+      "MCP Tools: Semantic search index format upgraded (1 provider migrated). Rebuilding automatically.",
+    );
   });
 });
 

@@ -3,8 +3,12 @@
  * worker, everything else stays on the main thread with `inner`
  * (`realPipelineFactory` in production).
  *
- * - WebGPU models (MiniLM and E5 on a machine with an adapter) are not
- *   moved: the GPU does the work there, and the path is left as it was.
+ * - WebGPU models (MiniLM on a machine with an adapter) are not moved:
+ *   the GPU does the work there, and the path is left as it was. Models
+ *   with quantized weights arrive here already pinned to WASM by their
+ *   model downloader (`wasmPinForDtype`, #680); this factory applies no
+ *   precision rule of its own, so the vector probe can still ask it for
+ *   a quantized load on WebGPU.
  * - No way to spawn a worker (a source checkout, the headless build) means
  *   the main thread, as before.
  * - A worker that cannot boot means the main thread too, for the rest of

@@ -66,3 +66,45 @@ So the WebGPU execution provider is what broke the rankings, not quantization: t
 - **Keeping WebGPU with q8 weights.** Rejected. It was tested and ranked as badly as q4.
 - **Forcing WASM for every provider.** Not chosen for now. Only Gemma was shown to be broken on WebGPU, and MiniLM and e5 would lose the GPU without evidence that they need to.
 - **Applying the Dense projections in JavaScript.** Rejected. The export already does it in the graph, and doing it again in JavaScript would mean shipping the weights twice.
+
+## Addendum 2026-12-13: no quantized weights on WebGPU, for any model (#680)
+
+### What the vector probe showed
+
+The vector probe (`scripts/vector-probe/`, #680) embeds the same sentences with this plugin's bundle on WebGPU and on WASM, inside Obsidian, and compares the vectors. It ran on 2026-12-13 on a machine that resolves WebGPU, with 8 sentences and an agreement threshold of cosine 0.99. The ranking column is how many of 8 queries put the right note first.
+
+| Model | Weights | Cosine WebGPU against WASM (min / mean) | Ranking WebGPU | Ranking WASM |
+| --- | --- | --- | --- | --- |
+| MiniLM | none stated (fp32 on WebGPU) | 1.0000 / 1.0000 | 8/8 | 8/8 |
+| MiniLM | fp32 on both | 1.0000 / 1.0000 | 8/8 | 8/8 |
+| MiniLM | q8 on both | -0.0775 / 0.0263 | 1/8 | 8/8 |
+| Multilingual E5 base | q8 on both, as shipped | 0.6913 / 0.7320 | 1/8 | 8/8 |
+| EmbeddingGemma | q8 on both | mean -0.0004 | 0/8 | 8/8 |
+| EmbeddingGemma | q4 on both | mean 0.0478 | 1/8 | 8/8 |
+
+No run returned NaN or Infinity. The WebGPU side ran on the main thread and the WASM side in an embedding worker, as production does.
+
+So the fault this ADR found in EmbeddingGemma is not Gemma's. Every quantized weight file gives wrong vectors on the WebGPU execution provider in this environment, MiniLM's included, and fp32 is exact. Multilingual E5 shipped with q8 on WebGPU: on a machine with a GPU its index ranked notes close to at random, with no error anywhere.
+
+### Decision
+
+6. **One rule: a model whose WebGPU weights are not fp32 runs on WASM.**
+   `wasmPinForDtype` (`services/embedder.ts`) reads the model's dtype and answers `"wasm"` or nothing. The rule is "fp32 only", not a list of the precisions seen to fail: fp16 and the mixed ones were not measured, and an unmeasured precision does not get the benefit of the doubt.
+7. **No dtype for WebGPU counts as fp32.**
+   That is transformers.js' default on every device but WASM, and it is how MiniLM loads. It is an assumption about the library. The probe's MiniLM row is what would show it changing.
+8. **The rule is applied by the model downloader, not by a pipeline factory.**
+   The downloader is where a model's dtype is fixed, and every DLC model loads through one. The pin then travels in the load options, so the worker factory, its main-thread fallbacks and the `model backend` log line all agree. A factory that applied the rule itself would also reroute the probe, which asks the same factory for a quantized load on WebGPU: both sides would run on WASM and the broken case would read as fixed. Tests hold this on both ends.
+9. **Today this moves Multilingual E5 only.**
+   E5 goes to WASM in an embedding worker (ADR-0036) with the q8 file it already downloaded. MiniLM states no dtype and stays on WebGPU. EmbeddingGemma keeps its own explicit pin from decision 1 of the first part, which the rule would give it anyway.
+10. **`multilingual-e5-base` goes to vector revision 1.**
+    Its stored vectors are replaced. There is no user setting for the backend, so there is nothing for the rule to override; if one is ever added, the rule wins and logs it.
+
+### Consequences
+
+- Every Multilingual E5 user gets one rebuild after updating, **including those on a machine with no WebGPU, whose index was correct**. The store does not record which backend made a vector, and telling the two apart would have needed a format change. The cost was accepted knowingly (decision of 2026-12-13).
+- On a machine with WebGPU the E5 rebuild is slower than the one it replaces: it runs on the CPU, and on a large vault it can take hours. The startup notice says so in its own sentence instead of "index format upgraded". The existing checkpoint and resume (ADR-0036) apply.
+- Only the active provider rebuilds by itself. An E5 index that is discarded while another provider is selected is rebuilt when E5 is selected again.
+- The WebGPU entry of a quantized dtype is no longer loaded in production. It stays in the dtype record because it is what the rule reads and what the probe forces on that backend.
+- Running E5 at fp32 on WebGPU would keep the GPU, at a 1.11 GB download. It was not measured and is not done here. The probe can answer it: an fp32 row for E5 that passes is the evidence it would need.
+- A model that is added later with quantized WebGPU weights is pinned without anyone having to remember this ADR. A model added with a differing input cap per backend still has to pass the same backend to its provider, as E5 and Gemma do.
+- "Forcing WASM for every provider", rejected above for lack of evidence, is still not what this does: fp32 on WebGPU is measured correct and MiniLM keeps it.

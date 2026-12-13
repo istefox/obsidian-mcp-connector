@@ -19,12 +19,13 @@
  * also accessible via `getState()` for components mounting late.
  */
 
-import type {
-  DtypeSpec,
-  PipelineFactory,
-  PipelineFactoryWithProgress,
-  PipelineFn,
-  ProgressEvent,
+import {
+  wasmPinForDtype,
+  type DtypeSpec,
+  type PipelineFactory,
+  type PipelineFactoryWithProgress,
+  type PipelineFn,
+  type ProgressEvent,
 } from "./embedder";
 
 export type ModelState =
@@ -50,7 +51,11 @@ export type ModelDownloaderOpts = {
   innerFactory: PipelineFactoryWithProgress;
   /** Weight precision, forwarded to the inner factory on every backend. */
   dtype?: DtypeSpec;
-  /** Forwarded to the inner factory: run this model on WASM regardless. */
+  /**
+   * Forwarded to the inner factory: run this model on WASM regardless.
+   * Absent, the downloader still pins a model whose WebGPU weights are
+   * quantized (`wasmPinForDtype`).
+   */
   backend?: "wasm";
 };
 
@@ -89,17 +94,19 @@ class ModelDownloaderImpl implements ModelDownloader {
     this.setState({ kind: "downloading", progress: 0 });
     const promise = (async () => {
       try {
+        // Decided here and carried in the load options, so the worker
+        // factory, its main-thread fallbacks and the backend log all see
+        // the same answer (#680).
+        const backend = this.opts.backend ?? wasmPinForDtype(this.opts.dtype);
         const pipe = await this.opts.innerFactory(
           model,
           (info) => this.onProgress(info),
-          this.opts.dtype !== undefined || this.opts.backend !== undefined
+          this.opts.dtype !== undefined || backend !== undefined
             ? {
                 ...(this.opts.dtype !== undefined
                   ? { dtype: this.opts.dtype }
                   : {}),
-                ...(this.opts.backend !== undefined
-                  ? { backend: this.opts.backend }
-                  : {}),
+                ...(backend !== undefined ? { backend } : {}),
               }
             : undefined,
         );

@@ -121,9 +121,10 @@ export type PipelineLoadOpts = {
   dtype?: DtypeSpec;
   /**
    * Run this model on WASM even when WebGPU was resolved for the others.
-   * EmbeddingGemma needs it: on the WebGPU execution provider it returns
-   * vectors that rank notes at random, with q4 and q8 alike, while the
-   * same weights on WASM rank them correctly (ADR-0034).
+   * Every model with quantized weights needs it: on the WebGPU execution
+   * provider they return vectors that rank notes at random, while the
+   * same weights on WASM rank them correctly (`wasmPinForDtype`,
+   * ADR-0034).
    */
   backend?: "wasm";
 };
@@ -571,6 +572,33 @@ export function buildPipelineOptions(
   };
 }
 
+/**
+ * The one rule for weight precision on WebGPU (#680): a model whose
+ * WebGPU weights would be anything but fp32 runs on WASM instead.
+ *
+ * Measured inside Obsidian with the vector probe (2026-12-13,
+ * onnxruntime-web on Electron's WebGPU): every quantized file, q8 and q4,
+ * of all three models returned vectors that ranked notes at random, while
+ * fp32 on WebGPU and every precision on WASM agreed (ADR-0034).
+ *
+ * No dtype for WebGPU counts as fp32. That is the library's behaviour and
+ * not ours: transformers.js falls back to fp32 on every device but WASM
+ * (MiniLM, loaded with no dtype, fetches `onnx/model.onnx` there). If the
+ * library ever changes that default, MiniLM's probe row is what shows it.
+ *
+ * Returns the `backend` to load the model with, `undefined` to leave it
+ * where the machine resolved. Applied where a model's dtype is fixed (the
+ * model downloader), never inside a pipeline factory: the probe calls the
+ * factory with a quantized dtype and no backend to get a real WebGPU run,
+ * and a factory that rerouted it would compare WASM with WASM.
+ */
+export function wasmPinForDtype(
+  dtype: DtypeSpec | undefined,
+): PipelineLoadOpts["backend"] {
+  const onWebgpu = typeof dtype === "string" ? dtype : dtype?.webgpu;
+  return onWebgpu === undefined || onWebgpu === "fp32" ? undefined : "wasm";
+}
+
 /** Where a model's inference runs: an embedding worker or the renderer. */
 export type ModelThread = "worker" | "main";
 
@@ -579,8 +607,8 @@ export type ModelThread = "worker" | "main";
  * load.
  *
  * `backend resolved` names the machine's default, which a model may
- * override: EmbeddingGemma runs on WASM where that line says `webgpu`
- * (#665, ADR-0034). Two callers cover every load. `realPipelineFactory`
+ * override: EmbeddingGemma and Multilingual E5 run on WASM where that
+ * line says `webgpu` (#665, #680, ADR-0034). Two callers cover every load. `realPipelineFactory`
  * logs each main-thread load, the ones the worker factory hands back to
  * it included (no worker, a worker that cannot boot or load the model,
  * workers given up on after crashes). `createWorkerPipelineFactory` logs a

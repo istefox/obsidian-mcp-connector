@@ -24,6 +24,7 @@ import {
   DEFAULT_MODEL,
   probeBackend,
   realPipelineFactory,
+  wasmPinForDtype,
   type DtypeSpec,
 } from "./embedder";
 import { installVectorProbeHook } from "./vectorProbeHook";
@@ -90,6 +91,39 @@ export function isIndexableFile(f: unknown): f is TFile {
 // downloaders.
 const GEMMA_DTYPE: DtypeSpec = { wasm: "q8", webgpu: "q4" };
 const E5_DTYPE: DtypeSpec = { wasm: "q8", webgpu: "q8" };
+// Where E5 runs follows from its dtype: quantized weights on WebGPU mean
+// WASM (#680). Its downloader derives the same value on its own; this
+// copy is for the provider and for the probe's model table.
+const E5_BACKEND = wasmPinForDtype(E5_DTYPE);
+
+const E5_PROVIDER_KEY: ProviderKey = "multilingual-e5-base";
+
+/**
+ * What the user reads when startup discarded stale indexes.
+ * `outdatedVectorKeys` are the ones discarded for their vectors, not
+ * their layout. E5 gets its own sentence there: its rebuild now runs on
+ * WASM, far slower than the WebGPU one it replaces, and "format upgraded"
+ * would not say why a healthy-looking index is gone (#680).
+ */
+export function staleStoresNotice(
+  staleKeys: readonly ProviderKey[],
+  outdatedVectorKeys: readonly ProviderKey[],
+): string {
+  const e5 = outdatedVectorKeys.includes(E5_PROVIDER_KEY);
+  const others = staleKeys.length - (e5 ? 1 : 0);
+  const parts: string[] = [];
+  if (others > 0) {
+    parts.push(
+      `Semantic search index format upgraded (${others} provider${others > 1 ? "s" : ""} migrated). Rebuilding automatically.`,
+    );
+  }
+  if (e5) {
+    parts.push(
+      "The Multilingual E5 index was discarded: on some GPUs its vectors were wrong. Its rebuild runs on the CPU and can take hours on a large vault.",
+    );
+  }
+  return `MCP Tools: ${parts.join(" ")}`;
+}
 
 const START_RETRY_BASE_MS = 30_000;
 const START_RETRY_CAP_MS = 10 * 60_000;
@@ -204,16 +238,20 @@ export async function wireSemanticSearch(
   // session. Stores init lazily on first indexer/search use.
   const embeddingsBaseDir = `${pluginDir}/embeddings`;
   const registry = createEmbeddingStoreRegistry(ssAdapter, embeddingsBaseDir);
-  const { staleKeys: staleProviderKeys, probedCounts } =
-    await probeAndWipeStaleStores(registry, ssAdapter, embeddingsBaseDir);
+  const {
+    staleKeys: staleProviderKeys,
+    outdatedVectorKeys,
+    probedCounts,
+  } = await probeAndWipeStaleStores(registry, ssAdapter, embeddingsBaseDir);
 
   if (staleProviderKeys.length > 0) {
-    const wipedCount = staleProviderKeys.length;
+    const text = staleStoresNotice(staleProviderKeys, outdatedVectorKeys);
+    // The E5 sentence is longer and announces a slow rebuild: give it time.
+    const durationMs = outdatedVectorKeys.includes(E5_PROVIDER_KEY)
+      ? 20_000
+      : 8000;
     plugin.app.workspace.onLayoutReady(() => {
-      new Notice(
-        `MCP Tools: Semantic search index format upgraded (${wipedCount} provider${wipedCount > 1 ? "s" : ""} migrated). Rebuilding automatically.`,
-        8000,
-      );
+      new Notice(text, durationMs);
     });
   }
 
@@ -254,6 +292,7 @@ export async function wireSemanticSearch(
             label: "Multilingual E5 base",
             modelId: MULTILINGUAL_E5_MODEL_ID,
             dtype: E5_DTYPE,
+            ...(E5_BACKEND !== undefined ? { backend: E5_BACKEND } : {}),
             maxInputTokens: 512,
             queryPrefix: "query: ",
             passagePrefix: "passage: ",
@@ -299,10 +338,16 @@ export async function wireSemanticSearch(
   // everywhere but WASM: 1.23 GB for Gemma and 1.11 GB for E5 on WebGPU
   // (#597). Gemma has a 4-bit build (~197 MB) that WebGPU supports; fp16
   // and q4f16 do not work for it. E5's q4 is 823 MB, so it keeps q8.
+  // Since #680 neither model reaches WebGPU: quantized weights give wrong
+  // vectors there, and a model downloader pins such a dtype to WASM
+  // (`wasmPinForDtype`). The WebGPU entries stay as what the vector probe
+  // forces on that backend, and as what the rule reads.
   const gemmaDownloader = createModelDownloader({
     innerFactory: pipelineFactory,
     dtype: GEMMA_DTYPE,
-    // Gemma's vectors are wrong on WebGPU (ADR-0034).
+    // Gemma's vectors are wrong on WebGPU (ADR-0034). Stated on its own,
+    // though its q4 would pin it anyway: the provider reads the same
+    // constant for its input cap.
     backend: EMBEDDING_GEMMA_BACKEND,
   });
   const gemmaProvider = createEmbeddingGemmaProvider(gemmaDownloader.factory);
@@ -310,7 +355,10 @@ export async function wireSemanticSearch(
     innerFactory: pipelineFactory,
     dtype: E5_DTYPE,
   });
-  const e5Provider = createMultilingualE5Provider(e5Downloader.factory);
+  const e5Provider = createMultilingualE5Provider(
+    e5Downloader.factory,
+    E5_BACKEND,
+  );
 
   const embeddingProviders = {
     "embedding-gemma-300m": gemmaProvider,
@@ -766,9 +814,12 @@ export async function probeAndWipeStaleStores(
   baseDir: string,
 ): Promise<{
   staleKeys: ProviderKey[];
+  /** The stale stores whose vectors predate the provider's revision. */
+  outdatedVectorKeys: ProviderKey[];
   probedCounts: Partial<Record<ProviderKey, number>>;
 }> {
   const staleKeys: ProviderKey[] = [];
+  const outdatedVectorKeys: ProviderKey[] = [];
   const probedCounts: Partial<Record<ProviderKey, number>> = {};
   for (const key of ALL_PROVIDER_KEYS) {
     const probed = await registry.storeFor(key, PROVIDER_DIMS[key]).probe();
@@ -780,6 +831,9 @@ export async function probeAndWipeStaleStores(
         probed.revision < vectorRevisionFor(key))
     ) {
       staleKeys.push(key);
+      if (probed.revision < vectorRevisionFor(key)) {
+        outdatedVectorKeys.push(key);
+      }
     } else if (
       probed.version === FORMAT_VERSION &&
       probed.revision === vectorRevisionFor(key) &&
@@ -820,5 +874,5 @@ export async function probeAndWipeStaleStores(
     }
   }
 
-  return { staleKeys, probedCounts };
+  return { staleKeys, outdatedVectorKeys, probedCounts };
 }

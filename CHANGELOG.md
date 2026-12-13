@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multilingual E5 no longer returns wrong search results on a machine with a GPU.** On WebGPU, quantized model weights give wrong vectors inside Obsidian: measured with the vector probe, Multilingual E5 put the right note first for 1 query out of 8 there, against 8 out of 8 on WASM, with no error and nothing in the log. A model whose WebGPU weights are not full precision now always runs on WASM, in a background worker. Today that moves Multilingual E5; MiniLM uses full-precision weights on WebGPU, measured correct, and stays there; EmbeddingGemma has run on WASM since 3.2.1. **The Multilingual E5 index is rebuilt once after updating**, on every machine, including those without a GPU where it was already correct, because the index does not record where its vectors were computed. The rebuild runs on the CPU and can take hours on a large vault; it saves its progress and resumes after a restart. No new download (#680, ADR-0034)
+
 ### Added
 
 - **Optional "Full speed while rebuilding in the background" setting.** When the Obsidian window is hidden or covered, macOS moves its busy threads to the efficiency cores and an embedding rebuild runs about three times slower. With this option on (Settings, Semantic Search; off by default), the plugin switches Chromium's background throttling off while a rebuild runs and switches it back on when the rebuild finishes, fails, is stopped or the plugin unloads. Off keeps today's behaviour exactly. It applies to the next rebuild, needs no reload, and does nothing where Electron's `remote` is not available (mobile). Throttling is restored at the end of the rebuild, but a window that is already hidden is only demoted again the next time it is hidden
