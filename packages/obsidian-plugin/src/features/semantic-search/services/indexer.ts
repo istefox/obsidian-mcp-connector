@@ -279,7 +279,8 @@ class LiveIndexerImpl implements SemanticIndexer {
    * One set per running full pass: the notes that pass could not read.
    * Passes can overlap (the start pass and the Rebuild button), so each
    * keeps its own; a later successful read of a note (a live edit or
-   * another pass) takes it out of every one of them, so no pass drops
+   * another pass) takes it out of every one of them as soon as the read
+   * settles, before anything is written, so no pass drops
    * the records that read has just written.
    */
   private passUnreadable = new Set<Set<string>>();
@@ -458,8 +459,7 @@ class LiveIndexerImpl implements SemanticIndexer {
             skipped++;
             return false;
           }
-          if (!(await this.processFile(f.path, f.mtime)))
-            unreadable.add(f.path);
+          await this.processFile(f.path, f.mtime, unreadable);
           return true;
         },
       });
@@ -489,9 +489,11 @@ class LiveIndexerImpl implements SemanticIndexer {
     // a note it could not check would answer with content the note may
     // no longer hold. Its mtime goes with them, so the next pass reads
     // it again. The caller's flush persists all of it.
-    // A note a live edit has read since is not in the set any more, and
-    // each delete yields: check the set again right before each one, so
-    // an edit that lands in the middle of the drop keeps its records.
+    // A note read since (a live edit, another pass) left the set the
+    // moment that read settled, before its fresh records were written,
+    // and each delete yields: check the set again right before each
+    // one, so an edit that lands in the middle of the drop keeps its
+    // records at whatever point it settles.
     for (const path of [...unreadable]) {
       if (unreadable.has(path)) await this.opts.store.delete(path);
     }
@@ -552,23 +554,27 @@ class LiveIndexerImpl implements SemanticIndexer {
     this.timers.set(path, handle);
   }
 
-  /** Resolves false when a note still in the vault could not be read. */
+  /**
+   * Resolves false when a note still in the vault could not be read.
+   * `unreadable` is the set of the full pass that asked, if any: a
+   * failed read goes into it.
+   */
   private async processFile(
     path: string,
     knownMtime?: number,
+    unreadable?: Set<string>,
   ): Promise<boolean> {
     // Serialize per-path so a fast modify→delete sequence does not
     // race the in-flight processor for the prior modify event.
     const prior = this.inFlight.get(path);
     const next = (async () => {
       if (prior) await prior.catch(() => {});
-      return this.doProcessFile(path, knownMtime);
+      return this.doProcessFile(path, knownMtime, unreadable);
     })();
     this.inFlight.set(path, next);
     let read: boolean;
     try {
       read = await next;
-      if (read) for (const set of this.passUnreadable) set.delete(path);
       // Schedule a debounced flush so the upsert/delete the file just
       // produced eventually reaches disk. Coalesces bursts.
       this.scheduleFlush();
@@ -583,8 +589,29 @@ class LiveIndexerImpl implements SemanticIndexer {
   private async doProcessFile(
     path: string,
     knownMtime?: number,
+    unreadable?: Set<string>,
   ): Promise<boolean> {
-    return processOnePath(this.opts, path, knownMtime);
+    // The pass sets change the moment the read settles, before any
+    // write: the end-of-pass drop checks a set synchronously right
+    // before each delete, so a note whose read succeeded is out of
+    // every set before its fresh records exist, and a failed read is in
+    // its pass's set before a queued live edit can read the note again.
+    // A read that succeeded but was never written (the chunker, the
+    // embedder or the store threw) indexed nothing: the note goes back
+    // into the sets of the passes still running.
+    const cleared: Set<string>[] = [];
+    try {
+      return await processOnePath(this.opts, path, knownMtime, (read) => {
+        if (!read) unreadable?.add(path);
+        else
+          for (const set of this.passUnreadable)
+            if (set.delete(path)) cleared.push(set);
+      });
+    } catch (err) {
+      for (const set of cleared)
+        if (this.passUnreadable.has(set)) set.add(path);
+      throw err;
+    }
   }
 
   private scheduleFlush(): void {
@@ -878,6 +905,7 @@ async function processOnePath(
   deps: ProcessDeps,
   path: string,
   knownMtime?: number,
+  onRead?: (read: boolean) => void,
 ): Promise<boolean> {
   // Capture the mtime BEFORE reading: stamping it after the read could
   // record a newer mtime for older content if the file changes in
@@ -897,12 +925,15 @@ async function processOnePath(
         path,
         error: error instanceof Error ? error.message : String(error),
       });
+      onRead?.(false);
       return false;
     }
     // Genuine deletion: the path is gone from the vault.
+    onRead?.(true);
     await deps.store.delete(path);
     return true;
   }
+  onRead?.(true);
 
   const chunks = await deps.chunker(content);
   if (chunks.length === 0) {
