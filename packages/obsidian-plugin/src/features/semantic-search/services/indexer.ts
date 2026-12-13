@@ -433,6 +433,9 @@ class LiveIndexerImpl implements SemanticIndexer {
         await this.flushInFlight;
       },
     });
+    // Registered until the drop below is done: a live edit that reads a
+    // note while the pass is ending takes it out of the set, and the
+    // drop yields between deletes, so an edit can land in the middle of it.
     try {
       await runFiles({
         files,
@@ -460,10 +463,23 @@ class LiveIndexerImpl implements SemanticIndexer {
           return true;
         },
       });
+      if (epoch !== this.epoch) return;
+      await this.dropUnread(unreadable);
     } finally {
       this.passUnreadable.delete(unreadable);
     }
-    if (epoch !== this.epoch) return;
+    this.opts.store.markBuildComplete();
+    logger.info("live indexer: rebuildAll finished", {
+      providerKey: this.opts.embedder.providerKey,
+      fileCount: files.length,
+      skippedUnchanged: skipped,
+    });
+  }
+
+  /**
+   * End of a full pass: drop the notes it could not read and record them.
+   */
+  private async dropUnread(unreadable: Set<string>): Promise<void> {
     // Every file of the vault was visited (a stop returned above, and
     // runFiles throws on an embedding failure): the store now vouches
     // for the whole vault. A note still in the vault that could not be
@@ -473,9 +489,13 @@ class LiveIndexerImpl implements SemanticIndexer {
     // a note it could not check would answer with content the note may
     // no longer hold. Its mtime goes with them, so the next pass reads
     // it again. The caller's flush persists all of it.
-    // A note a live edit has read since is not in the set any more.
+    // A note a live edit has read since is not in the set any more, and
+    // each delete yields: check the set again right before each one, so
+    // an edit that lands in the middle of the drop keeps its records.
+    for (const path of [...unreadable]) {
+      if (unreadable.has(path)) await this.opts.store.delete(path);
+    }
     const unread = [...unreadable];
-    for (const path of unread) await this.opts.store.delete(path);
     this.opts.store.setUnreadablePaths(unread);
     if (unread.length > 0) {
       logger.warn("live indexer: rebuildAll could not read some notes", {
@@ -484,12 +504,6 @@ class LiveIndexerImpl implements SemanticIndexer {
         paths: unread.slice(0, 20),
       });
     }
-    this.opts.store.markBuildComplete();
-    logger.info("live indexer: rebuildAll finished", {
-      providerKey: this.opts.embedder.providerKey,
-      fileCount: files.length,
-      skippedUnchanged: skipped,
-    });
   }
 
   async flush(): Promise<void> {

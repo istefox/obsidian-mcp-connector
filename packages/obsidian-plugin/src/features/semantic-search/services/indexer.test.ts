@@ -818,6 +818,97 @@ describe("live indexer", () => {
     expect(store.unreadablePaths()).toEqual([]);
   });
 
+  for (const landing of ["before", "after"] as const) {
+    test(`a live edit landing ${landing} the end-of-pass drop reaches it keeps its fresh records (#694)`, async () => {
+      // Locked notes ahead of b.md give the drop enough turns for the
+      // live edit to land in the middle of it.
+      const locked = Array.from(
+        { length: 25 },
+        (_, i) => `a${String(i).padStart(2, "0")}.md`,
+      );
+      const { vault, files, emit } = makeVault({
+        ...Object.fromEntries(locked.map((p) => [p, `alpha ${p}`])),
+        "b.md": "bravo",
+        "c.md": "charlie",
+      });
+      const { embedder } = fakeEmbeddingProvider();
+      const gate = () => {
+        let open!: () => void;
+        const opened = new Promise<void>((r) => (open = r));
+        return { open, opened };
+      };
+      const cParked = gate();
+      const cRelease = gate();
+      const bParked = gate();
+      const bRelease = gate();
+      const embed = embedder.embed;
+      embedder.embed = async (texts, role) => {
+        if (texts.some((t) => t.startsWith("charlie"))) {
+          cParked.open();
+          await cRelease.opened;
+        }
+        if (texts.some((t) => t.startsWith("bravo two"))) {
+          bParked.open();
+          await bRelease.opened;
+        }
+        return embed(texts, role);
+      };
+      const read = vault.read;
+      let failB = true;
+      vault.read = async (path) => {
+        if (path.startsWith("a")) throw new Error(`EBUSY ${path}`);
+        if (path === "b.md" && failB) {
+          failB = false;
+          throw new Error("EBUSY b.md");
+        }
+        return read(path);
+      };
+      // The drop runs the locked notes first, then b.md. Let the live edit
+      // of b.md finish at the drop of a00.md (before b.md's turn) or at
+      // the drop's own delete of b.md (after it).
+      const del = store.delete.bind(store);
+      store.delete = async (path) => {
+        const trigger = landing === "before" ? "a00.md" : "b.md";
+        if (path === trigger) bRelease.open();
+        await del(path);
+      };
+      const indexer = createLiveIndexer({
+        vault,
+        chunker: fakeChunker,
+        embedder,
+        store,
+        debounceMs: 5,
+      });
+      try {
+        const pass = indexer.start();
+        await cParked.opened;
+        // The pass gave up on b.md; a live edit now reads it fine and is
+        // still embedding when the pass ends.
+        files.set("b.md", "bravo two");
+        emit("modify", "b.md");
+        await bParked.opened;
+        cRelease.open();
+        await pass;
+        const end = Date.now() + 2000;
+        while (!store.recordsFor("b.md").length && Date.now() < end) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await indexer.flush();
+        expect(store.hasRecords("b.md")).toBe(true);
+        expect(store.hasRecords("a00.md")).toBe(false);
+        expect(store.unreadablePaths()).toContain("a00.md");
+        if (landing === "before") {
+          expect(store.unreadablePaths()).toEqual(locked);
+        }
+      } finally {
+        cRelease.open();
+        bRelease.open();
+        store.delete = del;
+        await indexer.stop();
+      }
+    });
+  }
+
   test("a note the pass could not read but a live edit then indexed keeps its fresh records (#694)", async () => {
     const { vault, files, emit } = makeVault({
       "b.md": "bravo",
