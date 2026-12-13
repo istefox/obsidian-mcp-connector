@@ -647,6 +647,39 @@ describe("live indexer", () => {
     expect(store.size()).toBe(0);
   });
 
+  test("only a pass that visits the whole vault marks the store's build complete (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "content" });
+    const unavailable = fakeEmbeddingProvider().embedder;
+    unavailable.isAvailable = async () => false;
+    const skipped = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder: unavailable,
+      store,
+      debounceMs: 30,
+    });
+    store.markBuildIncomplete();
+    await skipped.start();
+    await skipped.stop();
+    await store.flush();
+    // A pass that never ran (model not available) vouches for nothing:
+    // the store stays as unverified as it was (here, nothing on disk).
+    expect((await store.probe())?.complete).not.toBe(true);
+
+    const { embedder } = fakeEmbeddingProvider();
+    const full = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await full.start();
+    await full.stop();
+    await store.flush();
+    expect((await store.probe())?.complete).toBe(true);
+  });
+
   test("a path renamed or deleted while no indexer ran is pruned on the next start", async () => {
     const { vault, files } = makeVault({
       "old.md": "alpha",
@@ -782,6 +815,9 @@ function wrapStoreWithFlushSpy(store: Awaited<ReturnType<typeof makeStore>>): {
     mtimeFor: (path) => store.mtimeFor(path),
     setMtime: (path, mtime) => store.setMtime(path, mtime),
     probe: () => store.probe(),
+    markBuildIncomplete: () => store.markBuildIncomplete(),
+    markBuildComplete: () => store.markBuildComplete(),
+    isBuildComplete: () => store.isBuildComplete(),
     purge: (isExcluded) => store.purge(isExcluded),
     upsert: (records) => store.upsert(records),
     delete: (path) => store.delete(path),
@@ -1447,6 +1483,9 @@ function wrapStoreWithWriteSpy(store: Awaited<ReturnType<typeof makeStore>>): {
     mtimeFor: (path) => store.mtimeFor(path),
     setMtime: (path, mtime) => store.setMtime(path, mtime),
     probe: () => store.probe(),
+    markBuildIncomplete: () => store.markBuildIncomplete(),
+    markBuildComplete: () => store.markBuildComplete(),
+    isBuildComplete: () => store.isBuildComplete(),
     purge: (isExcluded) => store.purge(isExcluded),
     upsert: (records) => {
       upserts++;

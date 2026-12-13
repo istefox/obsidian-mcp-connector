@@ -276,6 +276,7 @@ export async function wireSemanticSearch(
     staleKeys: staleProviderKeys,
     outdatedVectorKeys,
     rebuildPendingKeys,
+    incompleteKeys: incompleteProviderKeys,
     probedCounts,
   } = await probeAndWipeStaleStores(registry, ssAdapter, embeddingsBaseDir);
 
@@ -595,7 +596,7 @@ export async function wireSemanticSearch(
     const _rebuildErrors = new Map<string, string>();
     // Builds scheduled for onLayoutReady at startup. They count as
     // building already, so a search in that window answers
-    // index_building rather than "not built, click Rebuild".
+    // index_building rather than "not built, click Rebuild" (#694).
     const _queuedRebuilds = new Set<string>();
     // Stores found stale at this start and not yet rebuilt. Their rebuild
     // replaces them (prune, migration, rewrite), so it starts only once
@@ -636,8 +637,15 @@ export async function wireSemanticSearch(
         state.dlcIndexers?.set(providerKey, dlcIndexer);
       }
 
-      const begin = () =>
-        existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      const begin = () => {
+        // Until this build runs to the end, every checkpoint and flush
+        // records the store as incomplete: a restart in between must not
+        // find a partial index that claims to be whole (#694). The indexer
+        // marks it complete once its pass finishes; the flush below
+        // persists that.
+        registry.storeFor(providerKey, ep.dimensions).markBuildIncomplete();
+        return existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      };
       const recorded = _staleStores.has(providerKey)
         ? ensurePendingRebuild(ssAdapter, embeddingsBaseDir, providerKey)
         : null;
@@ -690,6 +698,22 @@ export async function wireSemanticSearch(
             // Teardown may have started during the flush. It waits for this
             // step, but it must not find the provider swapped in behind it.
             if (closed) return;
+            // The indexer returns without a pass when the model is not
+            // available. Whatever the store holds is then partial, or
+            // empty: report it, never serve it as ready (#694).
+            if (!dlcStore.isBuildComplete()) {
+              _rebuildErrors.set(
+                providerKey,
+                "the embedding model was not available, so the index build did not run",
+              );
+              logger.warn(
+                "semantic-search: DLC rebuild did not run to the end",
+                {
+                  providerKey,
+                },
+              );
+              return;
+            }
             registry.markReady(providerKey);
             if (state.pendingProvider === providerKey) {
               state.pendingProvider = null;
@@ -778,6 +802,18 @@ export async function wireSemanticSearch(
       (staleProviderKeys.includes(activeRegistryKey) ||
         rebuildPendingKeys.includes(activeRegistryKey))
     ) {
+      _queuedRebuilds.add(activeRegistryKey);
+      plugin.app.workspace.onLayoutReady(() => {
+        _queuedRebuilds.delete(activeRegistryKey);
+        state.startRebuildFor?.(activeRegistryKey);
+      });
+    } else if (
+      activeRegistryKey &&
+      incompleteProviderKeys.includes(activeRegistryKey)
+    ) {
+      // #694: the active DLC index was left partial (a restart in the
+      // middle of its build). Resume it: start() skips every file whose
+      // stored mtime matches, so only the missing ones are embedded.
       _queuedRebuilds.add(activeRegistryKey);
       plugin.app.workspace.onLayoutReady(() => {
         _queuedRebuilds.delete(activeRegistryKey);
@@ -984,9 +1020,15 @@ export async function probeAndWipeStaleStores(
    * has not finished yet: their {@link rebuildPendingPath} file exists.
    */
   rebuildPendingKeys: ProviderKey[];
+  /**
+   * Current stores holding records whose last full build did not run to
+   * the end (#694). Left unready: the caller resumes the active one.
+   */
+  incompleteKeys: ProviderKey[];
   probedCounts: Partial<Record<ProviderKey, number>>;
 }> {
   const staleKeys: ProviderKey[] = [];
+  const incompleteKeys: ProviderKey[] = [];
   const outdatedVectorKeys: ProviderKey[] = [];
   const probedCounts: Partial<Record<ProviderKey, number>> = {};
   for (const key of ALL_PROVIDER_KEYS) {
@@ -1007,7 +1049,10 @@ export async function probeAndWipeStaleStores(
       probed.revision === vectorRevisionFor(key) &&
       probed.recordCount > 0
     ) {
-      registry.markReady(key);
+      // A build checkpoints partial records to disk (#671), so records
+      // alone do not make an index whole: only the completion marker does.
+      if (probed.complete) registry.markReady(key);
+      else incompleteKeys.push(key);
       probedCounts[key] = probed.recordCount;
     }
   }
@@ -1072,5 +1117,11 @@ export async function probeAndWipeStaleStores(
     }
   }
 
-  return { staleKeys, outdatedVectorKeys, rebuildPendingKeys, probedCounts };
+  return {
+    staleKeys,
+    outdatedVectorKeys,
+    incompleteKeys,
+    rebuildPendingKeys,
+    probedCounts,
+  };
 }

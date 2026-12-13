@@ -446,6 +446,12 @@ class LiveIndexerImpl implements SemanticIndexer {
       },
     });
     if (epoch !== this.epoch) return;
+    // Every file of the vault was visited (a stop returned above, and
+    // runFiles throws on an embedding failure): the store now vouches
+    // for the whole vault. A file whose read failed transiently keeps
+    // no new mtime, so the next session pass retries it. The caller's
+    // flush persists the marker.
+    this.opts.store.markBuildComplete();
     logger.info("live indexer: rebuildAll finished", {
       providerKey: this.opts.embedder.providerKey,
       fileCount: files.length,

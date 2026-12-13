@@ -32,6 +32,7 @@ import {
 } from "$/test-setup";
 import { captureLogLines } from "$/shared/log/logCapture";
 import { VECTOR_PROBE_KEY } from "./vectorProbeHook";
+import { searchVaultSmartHandler } from "$/features/mcp-tools/tools/searchVaultSmart";
 
 /** In-memory adapter tracking text + binary files and remove() calls. */
 function memAdapter() {
@@ -78,6 +79,8 @@ function seedStore(
   version: number,
   recordCount: number,
   revision = vectorRevisionFor(key),
+  // "absent": a store written before the completion marker existed.
+  complete: boolean | "absent" = true,
 ) {
   const dir = `${BASE}/${key}`;
   mem.files.set(
@@ -90,7 +93,11 @@ function seedStore(
   );
   mem.files.set(
     `${dir}/embeddings.meta.json`,
-    JSON.stringify({ version, revision, recordCount }),
+    JSON.stringify(
+      complete === "absent"
+        ? { version, revision, recordCount }
+        : { version, revision, recordCount, complete },
+    ),
   );
   mem.bins.set(`${dir}/embeddings.bin`, new ArrayBuffer(8));
   mem.files.set(`${dir}/mtimes.json`, "{}");
@@ -127,6 +134,33 @@ describe("probeAndWipeStaleStores", () => {
     expect(
       await mem.adapter.exists(`${BASE}/native-minilm-l6-v2/embeddings.bin`),
     ).toBe(true);
+  });
+
+  test("a current store whose build did not finish is left unready and reported incomplete (#694)", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "embedding-gemma-300m", FORMAT_VERSION, 7, undefined, false);
+    // Written before the marker existed: unverified, same treatment.
+    seedStore(
+      mem,
+      "multilingual-e5-base",
+      FORMAT_VERSION,
+      5,
+      undefined,
+      "absent",
+    );
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, incompleteKeys, probedCounts } =
+      await probeAndWipeStaleStores(registry, mem.adapter, BASE);
+    expect(staleKeys).toEqual([]);
+    expect(incompleteKeys.sort()).toEqual([
+      "embedding-gemma-300m",
+      "multilingual-e5-base",
+    ]);
+    expect(registry.isReady("embedding-gemma-300m")).toBe(false);
+    expect(registry.isReady("multilingual-e5-base")).toBe(false);
+    // Kept, not wiped: the resume embeds only what is missing.
+    expect(probedCounts["embedding-gemma-300m"]).toBe(7);
+    expect(mem.removed()).toEqual([]);
   });
 
   test("stale store: reported stale AND all its files wiped (legacy pair + segments)", async () => {
@@ -1070,6 +1104,62 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
     }
   }
 
+  test("once the resumed build finishes, the session after it loads the index ready (#694)", async () => {
+    const h = host();
+    addNotes("A", "B");
+    await interruptRebuild(h);
+
+    const model = standInModel();
+    try {
+      const resumed = (await wireSemanticSearch(h.plugin))!;
+      await until(() => resumed.registry!.isReady(DLC_KEY));
+      expect(resumed.registry!.isReady(DLC_KEY)).toBe(true);
+      await resumed.teardown();
+
+      const next = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(next.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(next.isRebuildingFor?.(DLC_KEY)).toBe(false);
+      } finally {
+        await next.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a resume that cannot run (model not available) leaves the partial index unready and says why (#694)", async () => {
+    const h = host();
+    addNotes("A", "B", "C");
+    await interruptRebuild(h);
+
+    const model = standInModel();
+    const proto = Object.getPrototypeOf(
+      createEmbeddingGemmaProvider(async () => {
+        throw new Error("model not available in tests");
+      }),
+    ) as { isAvailable: () => Promise<boolean> };
+    const available = spyOn(proto, "isAvailable");
+    available.mockResolvedValue(false);
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        await until(() => !state.isRebuildingFor?.(DLC_KEY));
+        expect(state.isRebuildingFor?.(DLC_KEY)).toBe(false);
+        expect(state.registry!.isReady(DLC_KEY)).toBe(false);
+        expect(state.dlcRebuildErrors?.get(DLC_KEY)).toContain("not available");
+        expect(
+          (await state.registry!.storeFor(DLC_KEY, 768).probe())?.complete,
+        ).toBe(false);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      available.mockRestore();
+      model.restore();
+    }
+  });
+
   test("a DLC rebuild cut short by teardown is not marked ready or swapped in", async () => {
     const h = host();
     addNotes("A", "B", "C");
@@ -1524,16 +1614,29 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
     await interruptRebuild(h);
 
     // The store the interrupted session left is current and non-empty,
-    // so the next session treats it as ready and subscribes to it.
+    // but its build never ran to the end: the next session must not
+    // serve it as finished (#694). It resumes the build instead, and
+    // reports it as building until then.
     const model = standInModel();
     h.holdLayout();
     const state = await wireSemanticSearch(h.plugin);
     try {
-      expect(state?.registry?.isReady(DLC_KEY)).toBe(true);
-      const watch = watchIndexer(state!.dlcIndexers!.get(DLC_KEY)!);
+      expect(state?.registry?.isReady(DLC_KEY)).toBe(false);
+      expect(state?.isRebuildingFor?.(DLC_KEY)).toBe(true);
+      // What a client gets in that window: a status, not partial results.
+      const answer = await searchVaultSmartHandler({
+        arguments: { query: "x" },
+        app: h.plugin.app,
+        plugin: mockPlugin({ semanticSearchState: state } as never),
+      });
+      expect(answer.isError).toBe(true);
+      expect(JSON.parse(answer.content[0]?.text ?? "{}").errorCode).toBe(
+        "index_building",
+      );
       h.ready();
-      await turn();
-      await watch.latest();
+      await until(() => state!.registry!.isReady(DLC_KEY));
+      expect(state?.registry?.isReady(DLC_KEY)).toBe(true);
+      expect(state?.isRebuildingFor?.(DLC_KEY)).toBe(false);
 
       const store = state!.registry!.storeFor(DLC_KEY, 768);
       expect(store.hasRecords("A.md")).toBe(true);

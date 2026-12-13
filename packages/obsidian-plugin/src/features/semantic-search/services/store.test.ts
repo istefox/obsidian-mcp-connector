@@ -851,6 +851,7 @@ describe("embedding store — probe() and meta sidecar", () => {
       version: FORMAT_VERSION,
       revision: 0,
       recordCount: 2,
+      complete: false,
     });
     // Meta is the commit marker: nothing may be written after it
     // except nothing (sentinel removal is a remove, not a write).
@@ -878,6 +879,8 @@ describe("embedding store — probe() and meta sidecar", () => {
       version: FORMAT_VERSION,
       revision: 0,
       recordCount: 1,
+      // No full build ever ran on this store.
+      complete: false,
     });
     expect(spy.binReads()).toBe(0);
   });
@@ -896,6 +899,8 @@ describe("embedding store — probe() and meta sidecar", () => {
       version: FORMAT_VERSION,
       revision: 0,
       recordCount: 1,
+      // No full build ever ran on this store.
+      complete: false,
     });
     expect(spy1.binReads()).toBe(0);
 
@@ -905,6 +910,8 @@ describe("embedding store — probe() and meta sidecar", () => {
       version: FORMAT_VERSION,
       revision: 0,
       recordCount: 1,
+      // No full build ever ran on this store.
+      complete: false,
     });
   });
 
@@ -949,6 +956,7 @@ describe("embedding store — probe() and meta sidecar", () => {
       version: FORMAT_VERSION,
       revision: 1,
       recordCount: 1,
+      complete: false,
     });
     const same = at(1);
     await same.init();
@@ -971,6 +979,82 @@ describe("embedding store — probe() and meta sidecar", () => {
     delete meta.revision;
     mem.files.set(META, JSON.stringify(meta));
     expect((await makeOn(mem.adapter).probe())?.revision).toBe(0);
+  });
+
+  describe("build completion marker (#694)", () => {
+    test("a build cut short leaves the store incomplete across a restart, even after a later flush", async () => {
+      const mem = makeMemAdapter();
+      const store = makeOn(mem.adapter);
+      store.markBuildIncomplete();
+      await store.init();
+      await store.upsert([rec2("a.md#0", "a.md")]);
+      await store.flush(); // a checkpoint
+
+      // Restart: the next session reads the marker, and an unrelated
+      // flush (a live edit) does not turn it into a finished build.
+      expect((await makeOn(mem.adapter).probe())?.complete).toBe(false);
+      const next = makeOn(mem.adapter);
+      await next.init();
+      await next.upsert([rec2("b.md#0", "b.md")]);
+      await next.flush();
+      expect((await makeOn(mem.adapter).probe())?.complete).toBe(false);
+    });
+
+    test("a completed build stays complete across a restart and a later live-edit flush", async () => {
+      const mem = makeMemAdapter();
+      const store = makeOn(mem.adapter);
+      store.markBuildIncomplete();
+      await store.init();
+      await store.upsert([rec2("a.md#0", "a.md")]);
+      store.markBuildComplete();
+      await store.flush();
+      expect((await makeOn(mem.adapter).probe())?.complete).toBe(true);
+
+      const next = makeOn(mem.adapter);
+      await next.init();
+      await next.upsert([rec2("b.md#0", "b.md")]);
+      await next.flush();
+      expect(await makeOn(mem.adapter).probe()).toEqual({
+        version: FORMAT_VERSION,
+        revision: 0,
+        recordCount: 2,
+        complete: true,
+      });
+    });
+
+    test("completion with no record change still reaches disk", async () => {
+      const mem = makeMemAdapter();
+      const store = makeOn(mem.adapter);
+      store.markBuildIncomplete();
+      await store.init();
+      await store.upsert([rec2("a.md#0", "a.md")]);
+      await store.flush();
+
+      // A resume pass that found every file current: no dirty segment.
+      const next = makeOn(mem.adapter);
+      await next.init();
+      next.markBuildComplete();
+      await next.flush();
+      expect((await makeOn(mem.adapter).probe())?.complete).toBe(true);
+    });
+
+    test("a store written before the marker existed is unverified", async () => {
+      const mem = makeMemAdapter();
+      const store = makeOn(mem.adapter);
+      await store.init();
+      await store.upsert([rec2("a.md#0", "a.md")]);
+      store.markBuildComplete();
+      await store.flush();
+      mem.files.set(
+        META,
+        JSON.stringify({
+          version: FORMAT_VERSION,
+          revision: 0,
+          recordCount: 1,
+        }),
+      );
+      expect((await makeOn(mem.adapter).probe())?.complete).toBe(false);
+    });
   });
 });
 

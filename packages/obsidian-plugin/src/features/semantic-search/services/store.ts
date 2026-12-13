@@ -97,6 +97,17 @@ export interface EmbeddingStore {
    * so reporting them as ready would be a lie.
    */
   probe(): Promise<StoreProbe | null>;
+  /**
+   * A full build of this store has started: until
+   * {@link markBuildComplete}, every flush records the store as
+   * incomplete, so a restart in the middle of the build does not
+   * serve the partial index as finished (#694).
+   */
+  markBuildIncomplete(): void;
+  /** A full pass over the vault ran to the end. Persisted on the next flush. */
+  markBuildComplete(): void;
+  /** The marker as it stands in memory: true only after markBuildComplete(). */
+  isBuildComplete(): boolean;
   scan(): AsyncIterable<EmbeddingRecord>;
   flush(): Promise<void>;
   close(): Promise<void>;
@@ -134,7 +145,26 @@ export type StoreProbe = {
   /** 0 when the store predates the field. */
   revision: number;
   recordCount: number;
+  /**
+   * False when the last full build did not run to the end, or when the
+   * store predates the marker and so cannot vouch for it (#694).
+   */
+  complete: boolean;
 };
+
+/**
+ * What a store written before the completion marker existed counts as.
+ * Unverified: such a store may be one an interrupted build left partial,
+ * which is the case #694 is about. The resume pass skips every file
+ * whose stored mtime still matches, so certifying a store that was in
+ * fact complete costs one model load and a quick pass, not a rebuild.
+ */
+const MARKERLESS_STORE_IS_COMPLETE = false;
+
+const completeOf = (parsed: { complete?: unknown }): boolean =>
+  typeof parsed.complete === "boolean"
+    ? parsed.complete
+    : MARKERLESS_STORE_IS_COMPLETE;
 
 // v4: chunk size now derived from provider.getMaxInputTokens() (WebGPU lets
 // EmbeddingGemma use its full 2K context). Stored hashes from v3 differ from
@@ -213,6 +243,14 @@ class EmbeddingStoreImpl implements EmbeddingStore {
   private readonly metaPath: string;
 
   private readonly vectorRevision: number;
+  /**
+   * The completion marker this store persists in its meta sidecar.
+   * null until either init() reads it from disk or a build sets it;
+   * an explicit set made before init() wins over the disk value.
+   */
+  private buildComplete: boolean | null = null;
+  /** The marker changed since the meta sidecar was last written. */
+  private metaDirty = false;
 
   constructor(private opts: EmbeddingStoreOpts) {
     this.vectorDim = opts.vectorDim ?? DEFAULT_VECTOR_DIM;
@@ -248,7 +286,12 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       if (await this.opts.adapter.exists(this.metaPath)) {
         const parsed = JSON.parse(
           await this.opts.adapter.read(this.metaPath),
-        ) as { version?: unknown; revision?: unknown; recordCount?: unknown };
+        ) as {
+          version?: unknown;
+          revision?: unknown;
+          recordCount?: unknown;
+          complete?: unknown;
+        };
         if (
           typeof parsed.version === "number" &&
           typeof parsed.recordCount === "number"
@@ -257,6 +300,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
             version: parsed.version,
             revision: revisionOf(parsed),
             recordCount: parsed.recordCount,
+            complete: completeOf(parsed),
           };
         }
       }
@@ -274,6 +318,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
           version: parsed.version,
           revision: revisionOf(parsed),
           recordCount: parsed.records?.length ?? 0,
+          complete: MARKERLESS_STORE_IS_COMPLETE,
         };
       }
       // Segmented store with a missing/corrupt meta sidecar: sum the
@@ -292,7 +337,14 @@ class EmbeddingStoreImpl implements EmbeddingStore {
         version ??= parsed.version;
         recordCount += parsed.records?.length ?? 0;
       }
-      return version === null ? null : { version, revision, recordCount };
+      return version === null
+        ? null
+        : {
+            version,
+            revision,
+            recordCount,
+            complete: MARKERLESS_STORE_IS_COMPLETE,
+          };
     } catch {
       return null;
     }
@@ -315,6 +367,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       // records are gone would make the rebuild skip everything.
       this.fileMtimes.clear();
       this.mtimeDirty = true;
+      this.buildComplete ??= false;
       return;
     }
 
@@ -331,6 +384,8 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       );
       if (outcome === "version-mismatch") await this.allowVersionDiscard();
       this.initialized = true;
+      // A pre-sidecar store carries no marker either.
+      this.buildComplete ??= MARKERLESS_STORE_IS_COMPLETE;
       if (outcome === "version-mismatch" || outcome === "unreadable") {
         this.markAllSegmentsDirty();
       } else {
@@ -374,9 +429,52 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       this.records.clear();
       this.fileIndex.clear();
       this.markAllSegmentsDirty();
+      this.buildComplete ??= false;
     }
+    this.buildComplete ??= await this.readPersistedComplete();
     this.initialized = true;
     await this.loadMtimes();
+  }
+
+  /** The marker in the meta sidecar; a store without one is unverified. */
+  private async readPersistedComplete(): Promise<boolean> {
+    try {
+      if (!(await this.opts.adapter.exists(this.metaPath))) {
+        return MARKERLESS_STORE_IS_COMPLETE;
+      }
+      return completeOf(
+        JSON.parse(await this.opts.adapter.read(this.metaPath)) as {
+          complete?: unknown;
+        },
+      );
+    } catch {
+      return MARKERLESS_STORE_IS_COMPLETE;
+    }
+  }
+
+  markBuildIncomplete(): void {
+    if (this.buildComplete === false) return;
+    this.buildComplete = false;
+    this.metaDirty = true;
+  }
+
+  markBuildComplete(): void {
+    if (this.buildComplete === true) return;
+    this.buildComplete = true;
+    this.metaDirty = true;
+  }
+
+  isBuildComplete(): boolean {
+    return this.buildComplete === true;
+  }
+
+  private metaJson(): string {
+    return JSON.stringify({
+      version: FORMAT_VERSION,
+      revision: this.vectorRevision,
+      recordCount: this.records.size,
+      complete: this.buildComplete ?? MARKERLESS_STORE_IS_COMPLETE,
+    });
   }
 
   /**
@@ -634,6 +732,15 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       // write, no sentinel needed — the sidecar is advisory and the
       // record pairs are untouched.
       if (this.mtimeDirty) await this.flushMtimes();
+      // A marker change with no record change (a resume pass that found
+      // every file current) still has to reach disk. The segments are
+      // untouched, so this one small write needs no sentinel either.
+      if (this.metaDirty && this.initialized) {
+        const dir = this.metaPath.split("/").slice(0, -1).join("/");
+        if (dir) await this.opts.adapter.mkdir(dir);
+        await this.opts.adapter.write(this.metaPath, this.metaJson());
+        this.metaDirty = false;
+      }
       return;
     }
 
@@ -701,14 +808,8 @@ class EmbeddingStoreImpl implements EmbeddingStore {
     // Meta sidecar last, still inside the window: it doubles as the
     // commit marker probe() trusts, so it must never describe segments
     // that didn't finish writing.
-    await this.opts.adapter.write(
-      this.metaPath,
-      JSON.stringify({
-        version: FORMAT_VERSION,
-        revision: this.vectorRevision,
-        recordCount: this.records.size,
-      }),
-    );
+    await this.opts.adapter.write(this.metaPath, this.metaJson());
+    this.metaDirty = false;
 
     // All writes succeeded — the segments are consistent, clear the sentinel.
     await this.removeSentinel();
