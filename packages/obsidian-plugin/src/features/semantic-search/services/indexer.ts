@@ -274,7 +274,7 @@ async function runFiles<T>(args: {
 
 class LiveIndexerImpl implements SemanticIndexer {
   private timers = new Map<string, number>();
-  private inFlight = new Map<string, Promise<void>>();
+  private inFlight = new Map<string, Promise<boolean>>();
   private unsubs: Array<() => void> = [];
   private running = false;
   /**
@@ -407,6 +407,9 @@ class LiveIndexerImpl implements SemanticIndexer {
       force,
     });
     let skipped = 0;
+    const unreadable: string[] = [];
+    // Notes the previous pass could not read: always read again.
+    const retry = new Set(this.opts.store.unreadablePaths());
     const checkpoint = createRebuildCheckpointer({
       label: "live indexer",
       providerKey: this.opts.embedder.providerKey,
@@ -436,21 +439,31 @@ class LiveIndexerImpl implements SemanticIndexer {
           !force &&
           f.mtime !== undefined &&
           f.mtime === this.opts.store.mtimeFor(f.path) &&
-          this.opts.store.hasRecords(f.path)
+          this.opts.store.hasRecords(f.path) &&
+          !retry.has(f.path)
         ) {
           skipped++;
           return false;
         }
-        await this.processFile(f.path, f.mtime);
+        if (!(await this.processFile(f.path, f.mtime))) unreadable.push(f.path);
         return true;
       },
     });
     if (epoch !== this.epoch) return;
     // Every file of the vault was visited (a stop returned above, and
     // runFiles throws on an embedding failure): the store now vouches
-    // for the whole vault. A file whose read failed transiently keeps
-    // no new mtime, so the next session pass retries it. The caller's
-    // flush persists the marker.
+    // for the whole vault. A note still in the vault that could not be
+    // read (a lock, an I/O error) does not hold the rest hostage: it is
+    // recorded instead, kept without a new mtime so the next pass
+    // retries it, and reported. The caller's flush persists both.
+    this.opts.store.setUnreadablePaths(unreadable);
+    if (unreadable.length > 0) {
+      logger.warn("live indexer: rebuildAll could not read some notes", {
+        providerKey: this.opts.embedder.providerKey,
+        count: unreadable.length,
+        paths: unreadable.slice(0, 20),
+      });
+    }
     this.opts.store.markBuildComplete();
     logger.info("live indexer: rebuildAll finished", {
       providerKey: this.opts.embedder.providerKey,
@@ -505,17 +518,22 @@ class LiveIndexerImpl implements SemanticIndexer {
     this.timers.set(path, handle);
   }
 
-  private async processFile(path: string, knownMtime?: number): Promise<void> {
+  /** Resolves false when a note still in the vault could not be read. */
+  private async processFile(
+    path: string,
+    knownMtime?: number,
+  ): Promise<boolean> {
     // Serialize per-path so a fast modify→delete sequence does not
     // race the in-flight processor for the prior modify event.
     const prior = this.inFlight.get(path);
     const next = (async () => {
       if (prior) await prior.catch(() => {});
-      await this.doProcessFile(path, knownMtime);
+      return this.doProcessFile(path, knownMtime);
     })();
     this.inFlight.set(path, next);
+    let read: boolean;
     try {
-      await next;
+      read = await next;
       // Schedule a debounced flush so the upsert/delete the file just
       // produced eventually reaches disk. Coalesces bursts.
       this.scheduleFlush();
@@ -524,13 +542,14 @@ class LiveIndexerImpl implements SemanticIndexer {
       // (a later schedule may have queued behind).
       if (this.inFlight.get(path) === next) this.inFlight.delete(path);
     }
+    return read;
   }
 
   private async doProcessFile(
     path: string,
     knownMtime?: number,
-  ): Promise<void> {
-    await processOnePath(this.opts, path, knownMtime);
+  ): Promise<boolean> {
+    return processOnePath(this.opts, path, knownMtime);
   }
 
   private scheduleFlush(): void {
@@ -824,7 +843,7 @@ async function processOnePath(
   deps: ProcessDeps,
   path: string,
   knownMtime?: number,
-): Promise<void> {
+): Promise<boolean> {
   // Capture the mtime BEFORE reading: stamping it after the read could
   // record a newer mtime for older content if the file changes in
   // between, and a too-old mtime only costs one redundant re-process.
@@ -843,17 +862,17 @@ async function processOnePath(
         path,
         error: error instanceof Error ? error.message : String(error),
       });
-      return;
+      return false;
     }
     // Genuine deletion: the path is gone from the vault.
     await deps.store.delete(path);
-    return;
+    return true;
   }
 
   const chunks = await deps.chunker(content);
   if (chunks.length === 0) {
     await deps.store.delete(path);
-    return;
+    return true;
   }
 
   const existingByHash = new Map<string, EmbeddingRecord>();
@@ -915,12 +934,13 @@ async function processOnePath(
   // dirty only) so the next session-start rebuild can skip the file.
   if (sameRecordSet(records, deps.store.recordsFor(path))) {
     if (mtime !== undefined) deps.store.setMtime(path, mtime);
-    return;
+    return true;
   }
 
   await deps.store.delete(path);
   await deps.store.upsert(records);
   if (mtime !== undefined) deps.store.setMtime(path, mtime);
+  return true;
 }
 
 /**

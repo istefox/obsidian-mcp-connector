@@ -5,6 +5,7 @@ import {
   probeAndWipeStaleStores,
   rebuildPendingPath,
   staleStoresNotice,
+  unreadableNotesNotice,
   purgeExcludedFromStores,
   wireSemanticSearch,
 } from "./productionWiring";
@@ -356,6 +357,19 @@ describe("staleStoresNotice", () => {
       ),
     ).toBe(
       "MCP Tools: Semantic search index format upgraded (1 provider migrated). Rebuilding automatically.",
+    );
+  });
+});
+
+describe("unreadableNotesNotice", () => {
+  test("names up to three notes and counts the rest", () => {
+    expect(unreadableNotesNotice(["a.md"])).toBe(
+      "MCP Tools: semantic search could not read 1 note (a.md). Search works without it; it is retried at the next indexing pass.",
+    );
+    expect(
+      unreadableNotesNotice(["a.md", "b.md", "c.md", "d.md", "e.md"]),
+    ).toBe(
+      "MCP Tools: semantic search could not read 5 notes (a.md, b.md, c.md and 2 more). Search works without them; they are retried at the next indexing pass.",
     );
   });
 });
@@ -1156,6 +1170,126 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
       }
     } finally {
       available.mockRestore();
+      model.restore();
+    }
+  });
+
+  test("a build interrupted mid-flush is rebuilt by the next start, not left unbuilt (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A", "B");
+    const model = standInModel();
+    try {
+      const first = (await wireSemanticSearch(h.plugin))!;
+      first.startRebuildFor!(DLC_KEY);
+      await until(() => first.registry!.isReady(DLC_KEY));
+      await first.teardown();
+      // The process died between two writes of a flush: the sentinel
+      // stays up and the store is not trusted any more.
+      h.mem.files.set(`${BASE}/${DLC_KEY}/embeddings.index.json.writing`, "1");
+
+      h.holdLayout();
+      const next = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(next.registry!.isReady(DLC_KEY)).toBe(false);
+        expect(next.isRebuildingFor?.(DLC_KEY)).toBe(true);
+        h.ready();
+        await until(() => next.registry!.isReady(DLC_KEY));
+        expect(next.registry!.isReady(DLC_KEY)).toBe(true);
+        const store = next.registry!.storeFor(DLC_KEY, 768);
+        expect(store.hasRecords("A.md")).toBe(true);
+        expect(store.hasRecords("B.md")).toBe(true);
+      } finally {
+        await next.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a finished build of a vault with no notes stays ready across a restart (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    const model = standInModel();
+    try {
+      const first = (await wireSemanticSearch(h.plugin))!;
+      first.startRebuildFor!(DLC_KEY);
+      await until(() => first.registry!.isReady(DLC_KEY));
+      await first.teardown();
+
+      h.holdLayout();
+      const next = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(next.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(next.isRebuildingFor?.(DLC_KEY)).toBe(false);
+      } finally {
+        await next.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a discarded index whose rebuild does not finish keeps its rebuild owed (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A");
+    seedStore(h.mem, DLC_KEY, FORMAT_VERSION - 1, 4);
+    const model = standInModel();
+    const proto = Object.getPrototypeOf(
+      createEmbeddingGemmaProvider(async () => {
+        throw new Error("model not available in tests");
+      }),
+    ) as { isAvailable: () => Promise<boolean> };
+    const available = spyOn(proto, "isAvailable");
+    available.mockResolvedValue(false);
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        await until(() => Boolean(state.dlcRebuildErrors?.get(DLC_KEY)));
+        expect(state.registry!.isReady(DLC_KEY)).toBe(false);
+        expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      available.mockRestore();
+      model.restore();
+    }
+  });
+
+  test("a note that cannot be read does not keep the index unready; it is recorded for the next pass (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A", "B");
+    const vault = h.plugin.app.vault as unknown as {
+      cachedRead: (f: TFile) => Promise<string>;
+      read: (f: TFile) => Promise<string>;
+    };
+    const cachedRead = vault.cachedRead.bind(vault);
+    const read = vault.read.bind(vault);
+    vault.cachedRead = async (f) => {
+      if (f.path === "B.md") throw new Error("EBUSY B.md");
+      return cachedRead(f);
+    };
+    vault.read = async (f) => {
+      if (f.path === "B.md") throw new Error("EBUSY B.md");
+      return read(f);
+    };
+    const model = standInModel();
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        state.startRebuildFor!(DLC_KEY);
+        await until(() => state.registry!.isReady(DLC_KEY));
+        expect(state.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(state.dlcRebuildErrors?.get(DLC_KEY)).toBeUndefined();
+        const store = state.registry!.storeFor(DLC_KEY, 768);
+        expect(store.hasRecords("A.md")).toBe(true);
+        expect(store.unreadablePaths()).toEqual(["B.md"]);
+        expect((await store.probe())?.complete).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      vault.cachedRead = cachedRead;
+      vault.read = read;
       model.restore();
     }
   });

@@ -147,6 +147,16 @@ export function staleStoresNotice(
 export const rebuildPendingPath = (baseDir: string, key: string): string =>
   `${baseDir}/${key}/rebuild.pending`;
 
+/**
+ * What the user reads when a finished build could not read some notes:
+ * the index is served without them and the next pass retries them.
+ */
+export function unreadableNotesNotice(paths: readonly string[]): string {
+  const shown = paths.slice(0, 3).join(", ");
+  const more = paths.length > 3 ? ` and ${paths.length - 3} more` : "";
+  return `MCP Tools: semantic search could not read ${paths.length} note${paths.length > 1 ? "s" : ""} (${shown}${more}). Search works without ${paths.length > 1 ? "them" : "it"}; ${paths.length > 1 ? "they are" : "it is"} retried at the next indexing pass.`;
+}
+
 const START_RETRY_BASE_MS = 30_000;
 const START_RETRY_CAP_MS = 10 * 60_000;
 
@@ -690,21 +700,26 @@ export async function wireSemanticSearch(
           const completion = (async () => {
             const dlcStore = registry.storeFor(providerKey, ep.dimensions);
             await dlcStore.flush();
-            // The rebuild owed since a discard is now on disk.
-            _staleStores.delete(providerKey);
-            await ssAdapter
-              .remove(rebuildPendingPath(embeddingsBaseDir, providerKey))
-              .catch(() => {});
+            // The rebuild owed since a discard is now on disk, but only
+            // once the build is whole: until then the next start resumes.
+            if (dlcStore.isBuildComplete()) {
+              _staleStores.delete(providerKey);
+              await ssAdapter
+                .remove(rebuildPendingPath(embeddingsBaseDir, providerKey))
+                .catch(() => {});
+            }
             // Teardown may have started during the flush. It waits for this
             // step, but it must not find the provider swapped in behind it.
             if (closed) return;
-            // The indexer returns without a pass when the model is not
-            // available. Whatever the store holds is then partial, or
-            // empty: report it, never serve it as ready (#694).
+            // The indexer leaves the store incomplete when the model is
+            // not available. Whatever the
+            // store holds is then partial, or empty: report it, never
+            // serve it as ready (#694). The next start resumes it when
+            // the store holds records or a rebuild is owed.
             if (!dlcStore.isBuildComplete()) {
               _rebuildErrors.set(
                 providerKey,
-                "the embedding model was not available, so the index build did not run",
+                "the embedding model was not available, so the index build did not finish",
               );
               logger.warn(
                 "semantic-search: DLC rebuild did not run to the end",
@@ -713,6 +728,17 @@ export async function wireSemanticSearch(
                 },
               );
               return;
+            }
+            const unreadable = dlcStore.unreadablePaths();
+            if (unreadable.length > 0) {
+              // Certified without them (#694): say which notes are
+              // missing from search until the next pass reads them.
+              logger.warn("semantic-search: index built without some notes", {
+                providerKey,
+                count: unreadable.length,
+                paths: unreadable.slice(0, 20),
+              });
+              new Notice(unreadableNotesNotice(unreadable), 15_000);
             }
             registry.markReady(providerKey);
             if (state.pendingProvider === providerKey) {
@@ -1033,7 +1059,20 @@ export async function probeAndWipeStaleStores(
   const probedCounts: Partial<Record<ProviderKey, number>> = {};
   for (const key of ALL_PROVIDER_KEYS) {
     const probed = await registry.storeFor(key, PROVIDER_DIMS[key]).probe();
-    if (!probed) continue;
+    if (!probed) {
+      // probe() answers null for a store that is absent and for one a
+      // crash left mid-flush. The second is a build to redo: its next
+      // init() discards the records, so the resume rebuilds from zero.
+      if (
+        key !== "native-minilm-l6-v2" &&
+        (await adapter
+          .exists(`${baseDir}/${key}/embeddings.index.json.writing`)
+          .catch(() => false))
+      ) {
+        incompleteKeys.push(key);
+      }
+      continue;
+    }
     // Older layout, or vectors an earlier build of this provider made.
     if (
       probed.version < FORMAT_VERSION ||
@@ -1047,7 +1086,9 @@ export async function probeAndWipeStaleStores(
     } else if (
       probed.version === FORMAT_VERSION &&
       probed.revision === vectorRevisionFor(key) &&
-      probed.recordCount > 0
+      // A finished build of a vault with no notes holds no records and
+      // is still an index; an unfinished one with none is nothing yet.
+      (probed.recordCount > 0 || probed.complete)
     ) {
       // A build checkpoints partial records to disk (#671), so records
       // alone do not make an index whole: only the completion marker does.

@@ -680,6 +680,91 @@ describe("live indexer", () => {
     expect((await store.probe())?.complete).toBe(true);
   });
 
+  test("a note still in the vault that cannot be read is recorded, not allowed to hold the index unready (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "alpha", "b.md": "bravo" });
+    const read = vault.read;
+    vault.read = async (path) => {
+      if (path === "b.md") throw new Error("EBUSY b.md");
+      return read(path);
+    };
+    const { embedder } = fakeEmbeddingProvider();
+    const adapter = memAdapter();
+    const open = () =>
+      createEmbeddingStore({
+        adapter,
+        binPath: "/p/embeddings.bin",
+        indexPath: "/p/embeddings.index.json",
+        vectorDim: DIM,
+      });
+    const own = open();
+    await own.init();
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store: own,
+      debounceMs: 30,
+    });
+    own.markBuildIncomplete();
+    await indexer.start();
+    await indexer.stop();
+    await own.flush();
+    // Certified without it, and the note to retry is on disk.
+    expect(own.hasRecords("a.md")).toBe(true);
+    expect(own.hasRecords("b.md")).toBe(false);
+    expect((await own.probe())?.complete).toBe(true);
+    const reopened = open();
+    await reopened.init();
+    expect(reopened.unreadablePaths()).toEqual(["b.md"]);
+
+    // The next pass reads it again, embeds it, and clears the record.
+    vault.read = read;
+    const retry = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store: own,
+      debounceMs: 30,
+    });
+    await retry.start();
+    await retry.stop();
+    await own.flush();
+    expect(own.hasRecords("b.md")).toBe(true);
+    expect(own.unreadablePaths()).toEqual([]);
+  });
+
+  test("a recorded note whose records look current is still read again by the next pass (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "alpha" });
+    const { embedder } = fakeEmbeddingProvider();
+    const first = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await first.start();
+    await first.stop();
+    store.setUnreadablePaths(["a.md"]);
+    const reads: string[] = [];
+    const read = vault.read;
+    vault.read = async (path) => {
+      reads.push(path);
+      return read(path);
+    };
+    const next = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await next.start();
+    await next.stop();
+    expect(reads).toContain("a.md");
+    expect(store.unreadablePaths()).toEqual([]);
+  });
+
   test("a path renamed or deleted while no indexer ran is pruned on the next start", async () => {
     const { vault, files } = makeVault({
       "old.md": "alpha",
@@ -818,6 +903,8 @@ function wrapStoreWithFlushSpy(store: Awaited<ReturnType<typeof makeStore>>): {
     markBuildIncomplete: () => store.markBuildIncomplete(),
     markBuildComplete: () => store.markBuildComplete(),
     isBuildComplete: () => store.isBuildComplete(),
+    setUnreadablePaths: (paths) => store.setUnreadablePaths(paths),
+    unreadablePaths: () => store.unreadablePaths(),
     purge: (isExcluded) => store.purge(isExcluded),
     upsert: (records) => store.upsert(records),
     delete: (path) => store.delete(path),
@@ -1486,6 +1573,8 @@ function wrapStoreWithWriteSpy(store: Awaited<ReturnType<typeof makeStore>>): {
     markBuildIncomplete: () => store.markBuildIncomplete(),
     markBuildComplete: () => store.markBuildComplete(),
     isBuildComplete: () => store.isBuildComplete(),
+    setUnreadablePaths: (paths) => store.setUnreadablePaths(paths),
+    unreadablePaths: () => store.unreadablePaths(),
     purge: (isExcluded) => store.purge(isExcluded),
     upsert: (records) => {
       upserts++;

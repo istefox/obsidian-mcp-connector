@@ -1038,6 +1038,84 @@ describe("embedding store — probe() and meta sidecar", () => {
       expect((await makeOn(mem.adapter).probe())?.complete).toBe(true);
     });
 
+    test("a flush still writing when another one starts cannot certify records it never wrote", async () => {
+      const mem = makeMemAdapter();
+      // Two notes in the same segment: the late writer would overwrite
+      // the second note's records with the first flush's older snapshot.
+      const first = "a.md";
+      let second = "b.md";
+      for (let i = 0; segmentOfPath(second) !== segmentOfPath(first); i++) {
+        second = `b${i}.md`;
+      }
+      let parked!: () => void;
+      const parkedAt = new Promise<void>((r) => (parked = r));
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      const writeBinary = mem.adapter.writeBinary.bind(mem.adapter);
+      let binWrites = 0;
+      mem.adapter.writeBinary = async (path, data) => {
+        if (++binWrites === 1) {
+          parked();
+          await released;
+        }
+        await writeBinary(path, data);
+      };
+
+      const store = makeOn(mem.adapter);
+      store.markBuildIncomplete();
+      await store.init();
+      await store.upsert([rec2(`${first}#0`, first)]);
+      const checkpoint = store.flush(); // the debounced one, parked
+      await parkedAt;
+      await store.upsert([rec2(`${second}#0`, second)]);
+      store.markBuildComplete();
+      const final = store.flush();
+      // Give the final flush time to finish before the parked one writes.
+      await new Promise((r) => setTimeout(r, 20));
+      release();
+      await Promise.all([checkpoint, final]);
+
+      const reopened = makeOn(mem.adapter);
+      const probed = await reopened.probe();
+      await reopened.init();
+      expect(probed).toMatchObject({ recordCount: 2, complete: true });
+      expect(reopened.size()).toBe(2);
+      expect(reopened.hasRecords(second)).toBe(true);
+    });
+
+    test("a record added while a flush is writing stays dirty for the next flush", async () => {
+      const mem = makeMemAdapter();
+      let parked!: () => void;
+      const parkedAt = new Promise<void>((r) => (parked = r));
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      const writeBinary = mem.adapter.writeBinary.bind(mem.adapter);
+      let binWrites = 0;
+      mem.adapter.writeBinary = async (path, data) => {
+        if (++binWrites === 1) {
+          parked();
+          await released;
+        }
+        await writeBinary(path, data);
+      };
+
+      const store = makeOn(mem.adapter);
+      await store.init();
+      await store.upsert([rec2("a.md#0", "a.md")]);
+      const flushing = store.flush();
+      await parkedAt;
+      await store.upsert([rec2("z.md#0", "z.md")]);
+      release();
+      await flushing;
+      // Not written by the flush that was already running...
+      await store.flush();
+      // ...but by the next one.
+      const reopened = makeOn(mem.adapter);
+      await reopened.init();
+      expect(reopened.hasRecords("z.md")).toBe(true);
+      expect((await makeOn(mem.adapter).probe())?.recordCount).toBe(2);
+    });
+
     test("a store written before the marker existed is unverified", async () => {
       const mem = makeMemAdapter();
       const store = makeOn(mem.adapter);
