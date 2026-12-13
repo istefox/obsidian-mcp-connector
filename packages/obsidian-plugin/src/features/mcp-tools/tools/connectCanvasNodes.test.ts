@@ -39,7 +39,7 @@ beforeEach(() => resetMockVault());
 
 describe("connect_canvas_nodes tool", () => {
   test("schema declares the tool name", () => {
-    expect(connectCanvasNodesSchema.get("name")?.toString()).toContain(
+    expect(connectCanvasNodesSchema.schema().get("name")?.toString()).toContain(
       "connect_canvas_nodes",
     );
   });

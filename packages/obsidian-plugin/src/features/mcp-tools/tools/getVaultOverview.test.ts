@@ -19,7 +19,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_vault_overview tool", () => {
   test("schema declares the tool name", () => {
-    expect(getVaultOverviewSchema.get("name")?.toString()).toContain(
+    expect(getVaultOverviewSchema.schema().get("name")?.toString()).toContain(
       "get_vault_overview",
     );
   });

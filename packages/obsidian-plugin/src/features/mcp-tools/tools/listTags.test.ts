@@ -14,7 +14,9 @@ beforeEach(() => resetMockVault());
 
 describe("list_tags tool", () => {
   test("schema declares the tool name", () => {
-    expect(listTagsSchema.get("name")?.toString()).toContain("list_tags");
+    expect(listTagsSchema.schema().get("name")?.toString()).toContain(
+      "list_tags",
+    );
   });
 
   test("returns empty result when vault has no tags", async () => {

@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import { TFile, type App } from "obsidian";
 import { ensureParentFolderExists } from "$/features/mcp-tools/services/ensureFolderExists";
@@ -7,21 +8,25 @@ import { checkCreateBinaryPrecondition } from "$/features/mcp-tools/services/cre
 import { resolveRequireWritePreconditions } from "$/features/mcp-tools/services/writePreconditionSetting";
 import type McpToolsPlugin from "$/main";
 
-export const createVaultBinaryFileSchema = type({
-  name: '"create_vault_binary_file"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path including extension (e.g. 'Images/Journal/sketch.png'). Any missing parent directories are created automatically.",
+export const createVaultBinaryFileSchema = lazyToolSchema(
+  "create_vault_binary_file",
+  () =>
+    type({
+      name: '"create_vault_binary_file"',
+      arguments: {
+        path: type("string>0").describe(
+          "Vault-relative path including extension (e.g. 'Images/Journal/sketch.png'). Any missing parent directories are created automatically.",
+        ),
+        content: type("string.base64").describe(
+          "Base64-encoded file bytes. An existing path is overwritten: pass overwrite: true to confirm (mandatory if this vault requires write preconditions).",
+        ),
+        "overwrite?": type("boolean").describe(
+          "Only meaningful when the path already exists. Must be true to replace an existing file when this vault requires write preconditions; when the setting is off, an existing file is overwritten unless this is explicitly false. Ignored for a new path. A plain boolean, not a content comparison: the risk here is the wrong path, not stale content.",
+        ),
+      },
+    }).describe(
+      "Creates a binary file (image, audio, any non-text file) from base64 content, overwriting an existing one when `overwrite` allows it; missing parent directories are created. Use create_vault_file for plain text. Request bodies are capped at 1 MiB (about 750 KB of file after base64); larger fails with HTTP 413.",
     ),
-    content: type("string.base64").describe(
-      "Base64-encoded file bytes. An existing path is overwritten: pass overwrite: true to confirm (mandatory if this vault requires write preconditions).",
-    ),
-    "overwrite?": type("boolean").describe(
-      "Only meaningful when the path already exists. Must be true to replace an existing file when this vault requires write preconditions; when the setting is off, an existing file is overwritten unless this is explicitly false. Ignored for a new path. A plain boolean, not a content comparison: the risk here is the wrong path, not stale content.",
-    ),
-  },
-}).describe(
-  "Creates a binary file (image, audio, any non-text file) from base64 content, overwriting an existing one when `overwrite` allows it; missing parent directories are created. Use create_vault_file for plain text. Request bodies are capped at 1 MiB (about 750 KB of file after base64); larger fails with HTTP 413.",
 );
 
 export type CreateVaultBinaryFileContext = {

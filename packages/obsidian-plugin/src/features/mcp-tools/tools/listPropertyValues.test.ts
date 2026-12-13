@@ -19,7 +19,7 @@ function seed(path: string, fm: Record<string, unknown>): void {
 
 describe("list_property_values tool", () => {
   test("schema declares the tool name", () => {
-    expect(listPropertyValuesSchema.get("name")?.toString()).toContain(
+    expect(listPropertyValuesSchema.schema().get("name")?.toString()).toContain(
       "list_property_values",
     );
   });

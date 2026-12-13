@@ -9,9 +9,9 @@ beforeEach(() => resetMockVault());
 
 describe("list_obsidian_commands tool", () => {
   test("schema declares the tool name", () => {
-    expect(listObsidianCommandsSchema.get("name")?.toString()).toContain(
-      "list_obsidian_commands",
-    );
+    expect(
+      listObsidianCommandsSchema.schema().get("name")?.toString(),
+    ).toContain("list_obsidian_commands");
   });
 
   test("returns all registered commands when no filter", async () => {

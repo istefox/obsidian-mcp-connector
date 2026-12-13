@@ -1,17 +1,24 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 
-export const listObsidianCommandsSchema = type({
-  name: '"list_obsidian_commands"',
-  arguments: {
-    "filter?": type("string").describe(
-      "Case-insensitive substring; matches against command id or display name.",
+export const listObsidianCommandsSchema = lazyToolSchema(
+  "list_obsidian_commands",
+  () =>
+    type({
+      name: '"list_obsidian_commands"',
+      arguments: {
+        "filter?": type("string").describe(
+          "Case-insensitive substring; matches against command id or display name.",
+        ),
+        "limit?": type("number>0").describe(
+          "Max results returned (default 200).",
+        ),
+      },
+    }).describe(
+      "Lists registered Obsidian commands (core + plugins). Always read-only and unrestricted by command-permissions.",
     ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Lists registered Obsidian commands (core + plugins). Always read-only and unrestricted by command-permissions.",
 );
 
 export type ListObsidianCommandsContext = {

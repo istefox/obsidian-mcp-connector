@@ -1,23 +1,30 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveLinkTarget } from "../services/resolveLinkTarget";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 
-export const getOutgoingLinksSchema = type({
-  name: '"get_outgoing_links"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the source file."),
-    "includeEmbeds?": type("boolean").describe(
-      "Default `true`: embeds included, marked `embed: true`. `false` returns only regular links.",
-    ),
-    "includeUnresolved?": type("boolean").describe(
-      "Default `true`: unresolved links included with `resolved: false`. `false` filters them out.",
-    ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Returns every link in a file: body links, embeds (`![[…]]`), and frontmatter links. Each entry has linkpath, original syntax, display text, layer (`body` | `frontmatter`), embed flag, resolution status, and resolved path. Document order. `isError: true` if the file does not exist.",
+export const getOutgoingLinksSchema = lazyToolSchema("get_outgoing_links", () =>
+  type({
+    name: '"get_outgoing_links"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path to the source file.",
+      ),
+      "includeEmbeds?": type("boolean").describe(
+        "Default `true`: embeds included, marked `embed: true`. `false` returns only regular links.",
+      ),
+      "includeUnresolved?": type("boolean").describe(
+        "Default `true`: unresolved links included with `resolved: false`. `false` filters them out.",
+      ),
+      "limit?": type("number>0").describe(
+        "Max results returned (default 200).",
+      ),
+    },
+  }).describe(
+    "Returns every link in a file: body links, embeds (`![[…]]`), and frontmatter links. Each entry has linkpath, original syntax, display text, layer (`body` | `frontmatter`), embed flag, resolution status, and resolved path. Document order. `isError: true` if the file does not exist.",
+  ),
 );
 
 export type GetOutgoingLinksContext = {

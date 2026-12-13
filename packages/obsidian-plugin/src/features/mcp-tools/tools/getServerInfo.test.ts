@@ -3,7 +3,7 @@ import { getServerInfoHandler, getServerInfoSchema } from "./getServerInfo";
 
 describe("get_server_info tool", () => {
   test("schema declares the tool name", () => {
-    const name = getServerInfoSchema.get("name");
+    const name = getServerInfoSchema.schema().get("name");
     expect(name?.toString()).toContain("get_server_info");
   });
 

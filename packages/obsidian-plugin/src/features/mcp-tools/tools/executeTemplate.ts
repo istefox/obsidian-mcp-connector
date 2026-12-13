@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { fsErrorMessage } from "../services/fsErrorMessage";
 import { errorJson } from "../services/responseBuilders";
 import { type App, type TFile } from "obsidian";
@@ -31,27 +32,29 @@ interface AppWithInternalPlugins {
 // (NOT the settings mutex) so a slow template never blocks settings I/O.
 const templateExecutionMutex = createMutex();
 
-export const executeTemplateSchema = type({
-  name: '"execute_template"',
-  arguments: {
-    templatePath: type("string>0").describe(
-      "Vault-relative path to the Templater template file (e.g. 'Templates/daily.md').",
-    ),
-    "targetPath?": type("string").describe(
-      "Optional path of the note to create. With createFile true the note is created first and Templater renders against it, so tp.file.title/folder/path and on_all_templates_executed hooks see the new note. If omitted, the template is rendered and returned without writing a file, and tp.file.* describe the template itself.",
-    ),
-    // A real boolean: the registry's coerceBooleanParams turns the "true" /
-    // "false" strings some clients still send into booleans before the
-    // schema runs (#444), so the string-literal union is no longer needed.
-    "createFile?": type("boolean").describe(
-      "Set to true to create the note at targetPath. Ignored if targetPath is not supplied. Default false.",
-    ),
-    "arguments?": type("Record<string, string>").describe(
-      "Optional key-value pairs forwarded to the template via tp.user.mcpTools.prompt(argName).",
-    ),
-  },
-}).describe(
-  "Renders a template with Templater, else the core Templates plugin ({{title}}/{{date}}/{{time}} only). With targetPath and createFile true it also creates the note and renders against it; otherwise tp.file.* describe the template. Errors: templater_not_installed, template_not_found, file_exists, *_execution_failed. `arguments` is Templater-only.",
+export const executeTemplateSchema = lazyToolSchema("execute_template", () =>
+  type({
+    name: '"execute_template"',
+    arguments: {
+      templatePath: type("string>0").describe(
+        "Vault-relative path to the Templater template file (e.g. 'Templates/daily.md').",
+      ),
+      "targetPath?": type("string").describe(
+        "Optional path of the note to create. With createFile true the note is created first and Templater renders against it, so tp.file.title/folder/path and on_all_templates_executed hooks see the new note. If omitted, the template is rendered and returned without writing a file, and tp.file.* describe the template itself.",
+      ),
+      // A real boolean: the registry's coerceBooleanParams turns the "true" /
+      // "false" strings some clients still send into booleans before the
+      // schema runs (#444), so the string-literal union is no longer needed.
+      "createFile?": type("boolean").describe(
+        "Set to true to create the note at targetPath. Ignored if targetPath is not supplied. Default false.",
+      ),
+      "arguments?": type("Record<string, string>").describe(
+        "Optional key-value pairs forwarded to the template via tp.user.mcpTools.prompt(argName).",
+      ),
+    },
+  }).describe(
+    "Renders a template with Templater, else the core Templates plugin ({{title}}/{{date}}/{{time}} only). With targetPath and createFile true it also creates the note and renders against it; otherwise tp.file.* describe the template. Errors: templater_not_installed, template_not_found, file_exists, *_execution_failed. `arguments` is Templater-only.",
+  ),
 );
 
 export type ExecuteTemplateContext = {

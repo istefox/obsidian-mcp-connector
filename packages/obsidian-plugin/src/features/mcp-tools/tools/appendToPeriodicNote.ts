@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson } from "../services/responseBuilders";
 import { TFile, type App } from "obsidian";
 import {
@@ -18,22 +19,26 @@ import {
 } from "$/features/mcp-tools/services/anchorTargets";
 import { withVaultWriteLock } from "$/features/mcp-tools/services/vaultWriteLock";
 
-export const appendToPeriodicNoteSchema = type({
-  name: '"append_to_periodic_note"',
-  arguments: {
-    "period?": type('"daily"|"weekly"|"monthly"|"quarterly"|"yearly"').describe(
-      "Period granularity. Default `daily`.",
+export const appendToPeriodicNoteSchema = lazyToolSchema(
+  "append_to_periodic_note",
+  () =>
+    type({
+      name: '"append_to_periodic_note"',
+      arguments: {
+        "period?": type(
+          '"daily"|"weekly"|"monthly"|"quarterly"|"yearly"',
+        ).describe("Period granularity. Default `daily`."),
+        content: type("string").describe("Markdown content to append."),
+        "date?": type("string").describe(
+          "Period-specific ISO date. Formats: daily `YYYY-MM-DD`, weekly `YYYY-Www`, monthly `YYYY-MM`, quarterly `YYYY-QN`, yearly `YYYY`. Default: the period instance containing today in the plugin process timezone.",
+        ),
+        "underHeading?": type("string>0").describe(
+          'Appends inside this heading\'s section (exact leaf name or `Parent::Child` path). If the heading is missing the call fails with `errorCode: "heading_not_found"` but the auto-created note is kept; add the heading via `patch_vault_file` and retry.',
+        ),
+      },
+    }).describe(
+      "Appends to a periodic note (daily by default), auto-creating it like `get_or_create_periodic_note`. With `underHeading`, inserts inside that section; otherwise appends at end of file.",
     ),
-    content: type("string").describe("Markdown content to append."),
-    "date?": type("string").describe(
-      "Period-specific ISO date. Formats: daily `YYYY-MM-DD`, weekly `YYYY-Www`, monthly `YYYY-MM`, quarterly `YYYY-QN`, yearly `YYYY`. Default: the period instance containing today in the plugin process timezone.",
-    ),
-    "underHeading?": type("string>0").describe(
-      'Appends inside this heading\'s section (exact leaf name or `Parent::Child` path). If the heading is missing the call fails with `errorCode: "heading_not_found"` but the auto-created note is kept; add the heading via `patch_vault_file` and retry.',
-    ),
-  },
-}).describe(
-  "Appends to a periodic note (daily by default), auto-creating it like `get_or_create_periodic_note`. With `underHeading`, inserts inside that section; otherwise appends at end of file.",
 );
 
 export type AppendToPeriodicNoteContext = {

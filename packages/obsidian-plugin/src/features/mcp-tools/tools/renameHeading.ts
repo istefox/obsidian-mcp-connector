@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { fsErrorMessage } from "../services/fsErrorMessage";
 import { errorJson, successText } from "../services/responseBuilders";
 import { TFile, type App } from "obsidian";
@@ -12,29 +13,31 @@ import {
 } from "../services/headingRename";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 
-export const renameHeadingSchema = type({
-  name: '"rename_heading"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path of the file containing the heading to rename.",
-    ),
-    from: {
-      text: type("string>0").describe(
-        "Exact (case-sensitive) heading text to match. Cache-derived; matching is case-sensitive, mirroring Obsidian's link resolution.",
+export const renameHeadingSchema = lazyToolSchema("rename_heading", () =>
+  type({
+    name: '"rename_heading"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path of the file containing the heading to rename.",
       ),
-      "level?": type("1<=number.integer<=6").describe(
-        "Heading level (1-6). Optional. When omitted, ambiguity across levels surfaces as `errorCode: ambiguous_heading` with a `candidates` array.",
+      from: {
+        text: type("string>0").describe(
+          "Exact (case-sensitive) heading text to match. Cache-derived; matching is case-sensitive, mirroring Obsidian's link resolution.",
+        ),
+        "level?": type("1<=number.integer<=6").describe(
+          "Heading level (1-6). Optional. When omitted, ambiguity across levels surfaces as `errorCode: ambiguous_heading` with a `candidates` array.",
+        ),
+      },
+      to: type("string>0").describe(
+        "New heading text. Must not match an existing same-level heading in the file (fail-loud per `heading_collision`).",
+      ),
+      "dry_run?": type("boolean").describe(
+        "When `true`, computes the full plan (the files that would change and how many links each would have rewritten) and writes nothing. Default `false`.",
       ),
     },
-    to: type("string>0").describe(
-      "New heading text. Must not match an existing same-level heading in the file (fail-loud per `heading_collision`).",
-    ),
-    "dry_run?": type("boolean").describe(
-      "When `true`, computes the full plan (the files that would change and how many links each would have rewritten) and writes nothing. Default `false`.",
-    ),
-  },
-}).describe(
-  "Renames a heading in a vault file and rewrites every backlinking reference (wikilinks, markdown links, subheading paths) across the vault. Plans first, then applies atomically; `dry_run: true` returns the plan alone. Fails on a missing heading, ambiguous match or destination collision. Frontmatter aliases and hidden folders are not rewritten.",
+  }).describe(
+    "Renames a heading in a vault file and rewrites every backlinking reference (wikilinks, markdown links, subheading paths) across the vault. Plans first, then applies atomically; `dry_run: true` returns the plan alone. Fails on a missing heading, ambiguous match or destination collision. Frontmatter aliases and hidden folders are not rewritten.",
+  ),
 );
 
 export type RenameHeadingContext = {

@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import {
   headingEntriesFromCache,
@@ -16,30 +17,34 @@ import {
 } from "../services/responseBuilders";
 import { comparePaths } from "../services/pathUtils";
 
-export const getVaultFilePartialSchema = type({
-  name: '"get_vault_file_partial"',
-  arguments: {
-    filename: type("string>0").describe("Vault-relative path to the file."),
-    mode: type(
-      '"frontmatter" | "heading" | "block" | "document-map" | "lines"',
-    ).describe(
-      "`frontmatter` = one field value; `heading` = the markdown section under the heading; `block` = the range of the block reference; `document-map` = outline only (headings, block ids, frontmatter keys), no body; `lines` = a raw 0-indexed inclusive line range via `startLine`/`endLine`.",
+export const getVaultFilePartialSchema = lazyToolSchema(
+  "get_vault_file_partial",
+  () =>
+    type({
+      name: '"get_vault_file_partial"',
+      arguments: {
+        filename: type("string>0").describe("Vault-relative path to the file."),
+        mode: type(
+          '"frontmatter" | "heading" | "block" | "document-map" | "lines"',
+        ).describe(
+          "`frontmatter` = one field value; `heading` = the markdown section under the heading; `block` = the range of the block reference; `document-map` = outline only (headings, block ids, frontmatter keys), no body; `lines` = a raw 0-indexed inclusive line range via `startLine`/`endLine`.",
+        ),
+        "target?": type("string>0").describe(
+          "Frontmatter field name, heading text (nested path via `targetDelimiter`), or block id (leading `^` optional). Ignored for `document-map` and `lines`.",
+        ),
+        "targetDelimiter?": type("string>0").describe(
+          'Delimiter for nested heading paths, e.g. `Parent::Child`. Default `::`. Only for `mode: "heading"`.',
+        ),
+        "startLine?": type("number.integer>=0").describe(
+          '0-indexed first line to return, inclusive. Required for `mode: "lines"`.',
+        ),
+        "endLine?": type("number.integer>=0").describe(
+          '0-indexed last line to return, inclusive. Required for `mode: "lines"`; clamped to end-of-file if past it.',
+        ),
+      },
+    }).describe(
+      "Reads part of a vault file without loading the body: a single frontmatter field, a heading section, a block range, a raw line range, or the file outline. Read-only and cheap on large notes.",
     ),
-    "target?": type("string>0").describe(
-      "Frontmatter field name, heading text (nested path via `targetDelimiter`), or block id (leading `^` optional). Ignored for `document-map` and `lines`.",
-    ),
-    "targetDelimiter?": type("string>0").describe(
-      'Delimiter for nested heading paths, e.g. `Parent::Child`. Default `::`. Only for `mode: "heading"`.',
-    ),
-    "startLine?": type("number.integer>=0").describe(
-      '0-indexed first line to return, inclusive. Required for `mode: "lines"`.',
-    ),
-    "endLine?": type("number.integer>=0").describe(
-      '0-indexed last line to return, inclusive. Required for `mode: "lines"`; clamped to end-of-file if past it.',
-    ),
-  },
-}).describe(
-  "Reads part of a vault file without loading the body: a single frontmatter field, a heading section, a block range, a raw line range, or the file outline. Read-only and cheap on large notes.",
 );
 
 export type GetVaultFilePartialContext = {

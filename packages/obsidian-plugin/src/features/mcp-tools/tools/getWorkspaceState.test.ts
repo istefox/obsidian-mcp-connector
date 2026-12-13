@@ -147,12 +147,15 @@ async function run(
 
 describe("get_workspace_state", () => {
   test("schema declares the tool name and the one optional argument", () => {
-    expect(getWorkspaceStateSchema.get("name").toString()).toContain(
+    expect(getWorkspaceStateSchema.schema().get("name").toString()).toContain(
       "get_workspace_state",
     );
-    expect(getWorkspaceStateSchema.get("arguments").assert({})).toEqual({});
+    expect(
+      getWorkspaceStateSchema.schema().get("arguments").assert({}),
+    ).toEqual({});
     expect(
       getWorkspaceStateSchema
+        .schema()
         .get("arguments")
         .assert({ includeSidebars: true }),
     ).toEqual({ includeSidebars: true });

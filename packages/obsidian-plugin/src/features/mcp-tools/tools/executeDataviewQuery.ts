@@ -1,19 +1,24 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson } from "../services/responseBuilders";
 import type { App } from "obsidian";
 
-export const executeDataviewQuerySchema = type({
-  name: '"execute_dataview_query"',
-  arguments: {
-    query: type("string>0").describe(
-      'Dataview DQL query. Supports `TABLE`, `LIST`, `TASK`, and `CALENDAR` query types. Examples: `TABLE file.mtime FROM "Projects"`, `LIST FROM #client`, `TASK WHERE !completed`. For large vaults prefer `LIMIT n` in the query itself — the tool returns the full result with no row cap.',
+export const executeDataviewQuerySchema = lazyToolSchema(
+  "execute_dataview_query",
+  () =>
+    type({
+      name: '"execute_dataview_query"',
+      arguments: {
+        query: type("string>0").describe(
+          'Dataview DQL query. Supports `TABLE`, `LIST`, `TASK`, and `CALENDAR` query types. Examples: `TABLE file.mtime FROM "Projects"`, `LIST FROM #client`, `TASK WHERE !completed`. For large vaults prefer `LIMIT n` in the query itself — the tool returns the full result with no row cap.',
+        ),
+        "sourcePath?": type("string>0").describe(
+          "Optional vault-relative origin file. Establishes relative-link / `this.*` resolution context for the query (maps to Dataview's `originFile` internally).",
+        ),
+      },
+    }).describe(
+      'Run a Dataview DQL query and return the native typed result: `{type:"table", headers, values}` for TABLE, `{type:"list"|"task"|"calendar", values}` for the others. Needs the Dataview plugin; errors `dataview_not_installed`, `dataview_not_ready` (index building, retry shortly), `dataview_query_failed` (DQL rejected, underlying error verbatim).',
     ),
-    "sourcePath?": type("string>0").describe(
-      "Optional vault-relative origin file. Establishes relative-link / `this.*` resolution context for the query (maps to Dataview's `originFile` internally).",
-    ),
-  },
-}).describe(
-  'Run a Dataview DQL query and return the native typed result: `{type:"table", headers, values}` for TABLE, `{type:"list"|"task"|"calendar", values}` for the others. Needs the Dataview plugin; errors `dataview_not_installed`, `dataview_not_ready` (index building, retry shortly), `dataview_query_failed` (DQL rejected, underlying error verbatim).',
 );
 
 export type ExecuteDataviewQueryContext = {

@@ -1,15 +1,20 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 
-export const getNotePropertiesSchema = type({
-  name: '"get_note_properties"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the note."),
-  },
-}).describe(
-  "Reads the whole frontmatter (all note properties) of a note as one JSON object, native YAML types preserved, from Obsidian's metadata cache. `frontmatter: null` when the note has none; that is not an error. Cheaper than one `get_note_property` call per key.",
+export const getNotePropertiesSchema = lazyToolSchema(
+  "get_note_properties",
+  () =>
+    type({
+      name: '"get_note_properties"',
+      arguments: {
+        path: type("string>0").describe("Vault-relative path to the note."),
+      },
+    }).describe(
+      "Reads the whole frontmatter (all note properties) of a note as one JSON object, native YAML types preserved, from Obsidian's metadata cache. `frontmatter: null` when the note has none; that is not an error. Cheaper than one `get_note_property` call per key.",
+    ),
 );
 
 export type GetNotePropertiesContext = {

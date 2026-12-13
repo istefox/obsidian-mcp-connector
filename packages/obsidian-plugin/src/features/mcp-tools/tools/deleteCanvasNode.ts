@@ -1,20 +1,25 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { parseCanvas, serializeCanvas } from "../services/canvasDocument";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 
-export const deleteCanvasNodeSchema = type({
-  name: '"delete_canvas_node"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the .canvas file."),
-    nodeId: type("string>0").describe(
-      "Id of the node to remove, as returned by `get_canvas`.",
-    ),
-  },
-}).describe(
-  "Removes one node from a canvas together with every edge attached to it, so the file never holds a dangling edge. Other nodes keep their positions; a group's members are not removed with the group. Atomic write. Returns the removed node and the ids of the removed edges.",
+export const deleteCanvasNodeSchema = lazyToolSchema("delete_canvas_node", () =>
+  type({
+    name: '"delete_canvas_node"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path to the .canvas file.",
+      ),
+      nodeId: type("string>0").describe(
+        "Id of the node to remove, as returned by `get_canvas`.",
+      ),
+    },
+  }).describe(
+    "Removes one node from a canvas together with every edge attached to it, so the file never holds a dangling edge. Other nodes keep their positions; a group's members are not removed with the group. Atomic write. Returns the removed node and the ids of the removed edges.",
+  ),
 );
 
 export type DeleteCanvasNodeContext = {

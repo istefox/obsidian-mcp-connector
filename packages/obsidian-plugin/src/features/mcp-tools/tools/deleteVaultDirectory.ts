@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { fsErrorMessage } from "../services/fsErrorMessage";
 import {
   errorJson,
@@ -12,24 +13,28 @@ import { withVaultWriteLock } from "$/features/mcp-tools/services/vaultWriteLock
 /** How many descendant paths a dry run lists before truncating. */
 const DRY_RUN_SAMPLE_LIMIT = 50;
 
-export const deleteVaultDirectorySchema = type({
-  name: '"delete_vault_directory"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative directory path to delete (e.g. 'Archive/old-project'). Cannot be empty or the vault root.",
+export const deleteVaultDirectorySchema = lazyToolSchema(
+  "delete_vault_directory",
+  () =>
+    type({
+      name: '"delete_vault_directory"',
+      arguments: {
+        path: type("string>0").describe(
+          "Vault-relative directory path to delete (e.g. 'Archive/old-project'). Cannot be empty or the vault root.",
+        ),
+        "recursive?": type("boolean").describe(
+          "When `true`, deletes the directory together with every file and sub-directory it contains. When `false` (default), the call fails if the directory is non-empty. Use `true` deliberately.",
+        ),
+        "dry_run?": type("boolean").describe(
+          "When `true`, nothing is deleted: returns the count of files and sub-directories the call would remove, with a sample of their paths. Default false. Preview a recursive delete with this first.",
+        ),
+        "trash?": type("boolean").describe(
+          "When `true`, the directory goes through the vault's 'Deleted files' setting (system trash or .trash/) via fileManager.trashFile, so it can be recovered. Default false: permanent removal via adapter.rmdir, as before.",
+        ),
+      },
+    }).describe(
+      "Deletes a directory from the vault. Defaults to non-recursive (fails if the directory is not empty). Use `recursive: true` to remove the directory and all its contents in one call, `dry_run: true` to preview what would be removed, and `trash: true` to route the delete through the vault's trash setting instead of a permanent `adapter.rmdir`.",
     ),
-    "recursive?": type("boolean").describe(
-      "When `true`, deletes the directory together with every file and sub-directory it contains. When `false` (default), the call fails if the directory is non-empty. Use `true` deliberately.",
-    ),
-    "dry_run?": type("boolean").describe(
-      "When `true`, nothing is deleted: returns the count of files and sub-directories the call would remove, with a sample of their paths. Default false. Preview a recursive delete with this first.",
-    ),
-    "trash?": type("boolean").describe(
-      "When `true`, the directory goes through the vault's 'Deleted files' setting (system trash or .trash/) via fileManager.trashFile, so it can be recovered. Default false: permanent removal via adapter.rmdir, as before.",
-    ),
-  },
-}).describe(
-  "Deletes a directory from the vault. Defaults to non-recursive (fails if the directory is not empty). Use `recursive: true` to remove the directory and all its contents in one call, `dry_run: true` to preview what would be removed, and `trash: true` to route the delete through the vault's trash setting instead of a permanent `adapter.rmdir`.",
 );
 
 export type DeleteVaultDirectoryContext = {

@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App, TFile } from "obsidian";
 import { createExclusionFilter } from "$/shared/isUserIgnored";
 import { comparePaths, folderPrefix } from "../services/pathUtils";
@@ -6,27 +7,29 @@ import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 import { parseTaskLine, taskStatus } from "../services/taskLine";
 
-export const listTasksSchema = type({
-  name: '"list_tasks"',
-  arguments: {
-    "path?": type("string>0").describe(
-      "Vault-relative path of one markdown file. Only its tasks are returned.",
-    ),
-    "folder?": type("string>0").describe(
-      "Vault-relative folder. Only tasks in files under it (recursively) are returned. Ignored when `path` is set.",
-    ),
-    "status?": type('"open" | "done" | "all"').describe(
-      "`open` = `[ ]` only; `done` = any other marker (`[x]`, `[/]`, `[-]`, ...); `all` (default) = both.",
-    ),
-    "offset?": type("number.integer>=0").describe(
-      "Tasks to skip before the first returned one (default 0), for paging. Combine with `limit` and `totalTasks`.",
-    ),
-    "limit?": type("1<=number.integer<=1000").describe(
-      "Maximum number of tasks to return (1-1000, default 200). `truncated: true` says more follow the returned page.",
-    ),
-  },
-}).describe(
-  "Lists markdown tasks (`- [ ]`, `- [x]`, ...) across the vault, one file or one folder, from the metadata cache. Each task has `path`, 0-indexed `line`, `status`, raw `marker`, `text` and `parentLine` when nested, ordered by path then line. Read-only; pass the `line` to `set_task_status` to tick or untick one.",
+export const listTasksSchema = lazyToolSchema("list_tasks", () =>
+  type({
+    name: '"list_tasks"',
+    arguments: {
+      "path?": type("string>0").describe(
+        "Vault-relative path of one markdown file. Only its tasks are returned.",
+      ),
+      "folder?": type("string>0").describe(
+        "Vault-relative folder. Only tasks in files under it (recursively) are returned. Ignored when `path` is set.",
+      ),
+      "status?": type('"open" | "done" | "all"').describe(
+        "`open` = `[ ]` only; `done` = any other marker (`[x]`, `[/]`, `[-]`, ...); `all` (default) = both.",
+      ),
+      "offset?": type("number.integer>=0").describe(
+        "Tasks to skip before the first returned one (default 0), for paging. Combine with `limit` and `totalTasks`.",
+      ),
+      "limit?": type("1<=number.integer<=1000").describe(
+        "Maximum number of tasks to return (1-1000, default 200). `truncated: true` says more follow the returned page.",
+      ),
+    },
+  }).describe(
+    "Lists markdown tasks (`- [ ]`, `- [x]`, ...) across the vault, one file or one folder, from the metadata cache. Each task has `path`, 0-indexed `line`, `status`, raw `marker`, `text` and `parentLine` when nested, ordered by path then line. Read-only; pass the `line` to `set_task_status` to tick or untick one.",
+  ),
 );
 
 export type ListTasksContext = {

@@ -14,7 +14,7 @@ beforeEach(() => resetMockVault());
 
 describe("rename_vault_file tool", () => {
   test("schema declares the tool name", () => {
-    expect(renameVaultFileSchema.get("name")?.toString()).toContain(
+    expect(renameVaultFileSchema.schema().get("name")?.toString()).toContain(
       "rename_vault_file",
     );
   });

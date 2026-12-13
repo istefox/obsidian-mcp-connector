@@ -30,20 +30,25 @@
  */
 
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 import type McpToolsPlugin from "$/main";
 import { rateLimitTake } from "$/features/mcp-tools/services/rateLimit";
 
-export const executeObsidianCommandSchema = type({
-  name: '"execute_obsidian_command"',
-  arguments: {
-    commandId: type("string>0").describe(
-      "Obsidian command id to execute, e.g. 'editor:toggle-bold'. Use list_obsidian_commands to discover available commands. The user must have authorized this command in plugin settings.",
+export const executeObsidianCommandSchema = lazyToolSchema(
+  "execute_obsidian_command",
+  () =>
+    type({
+      name: '"execute_obsidian_command"',
+      arguments: {
+        commandId: type("string>0").describe(
+          "Obsidian command id to execute, e.g. 'editor:toggle-bold'. Use list_obsidian_commands to discover available commands. The user must have authorized this command in plugin settings.",
+        ),
+      },
+    }).describe(
+      "Execute a registered Obsidian command by id. Gated by the command-permissions policy (deny-by-default + per-command allowlist, with optional modal confirmation) and rate-limited at 100/min. Always call list_obsidian_commands first to discover what commands exist in the current vault.",
     ),
-  },
-}).describe(
-  "Execute a registered Obsidian command by id. Gated by the command-permissions policy (deny-by-default + per-command allowlist, with optional modal confirmation) and rate-limited at 100/min. Always call list_obsidian_commands first to discover what commands exist in the current vault.",
 );
 
 export type ExecuteObsidianCommandContext = {

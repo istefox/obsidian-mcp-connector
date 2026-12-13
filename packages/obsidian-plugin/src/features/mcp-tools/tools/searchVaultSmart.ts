@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 import type McpToolsPlugin from "$/main";
@@ -10,35 +11,37 @@ import {
 } from "$/features/mcp-apps/services/searchResultsPayload";
 import { buildObsidianUri } from "../services/buildObsidianUri";
 
-export const searchVaultSmartSchema = type({
-  name: '"search_vault_smart"',
-  arguments: {
-    query: type("string>0").describe(
-      "Natural-language search phrase. Returns notes ranked by semantic similarity. Write a full sentence describing what you are looking for: it ranks better than a list of keywords.",
-    ),
-    "filter?": {
-      "includeFolders?": type("string[]").describe(
-        "Restrict results to notes whose path starts with one of these folder prefixes.",
+export const searchVaultSmartSchema = lazyToolSchema("search_vault_smart", () =>
+  type({
+    name: '"search_vault_smart"',
+    arguments: {
+      query: type("string>0").describe(
+        "Natural-language search phrase. Returns notes ranked by semantic similarity. Write a full sentence describing what you are looking for: it ranks better than a list of keywords.",
       ),
-      "excludeFolders?": type("string[]").describe(
-        "Skip notes whose path starts with one of these folder prefixes.",
+      "filter?": {
+        "includeFolders?": type("string[]").describe(
+          "Restrict results to notes whose path starts with one of these folder prefixes.",
+        ),
+        "excludeFolders?": type("string[]").describe(
+          "Skip notes whose path starts with one of these folder prefixes.",
+        ),
+      },
+      "limit?": type("number.integer>=1").describe(
+        "Maximum number of results to return. Default 10. Counts chunks, or notes when groupByFile is true.",
+      ),
+      "groupByFile?": type("boolean").describe(
+        "Keep only the best-scoring chunk of each note, so limit counts notes instead of chunks. Default false.",
+      ),
+      "excerptLength?": type("number.integer>=0").describe(
+        "Truncate each excerpt to this many characters, adding an ellipsis when cut. 0 drops the excerpt. Omit for the full excerpt.",
+      ),
+      "compact?": type("boolean").describe(
+        "Return only filePath and score for each result, the shortest output. Takes precedence over excerptLength.",
       ),
     },
-    "limit?": type("number.integer>=1").describe(
-      "Maximum number of results to return. Default 10. Counts chunks, or notes when groupByFile is true.",
-    ),
-    "groupByFile?": type("boolean").describe(
-      "Keep only the best-scoring chunk of each note, so limit counts notes instead of chunks. Default false.",
-    ),
-    "excerptLength?": type("number.integer>=0").describe(
-      "Truncate each excerpt to this many characters, adding an ellipsis when cut. 0 drops the excerpt. Omit for the full excerpt.",
-    ),
-    "compact?": type("boolean").describe(
-      "Return only filePath and score for each result, the shortest output. Takes precedence over excerptLength.",
-    ),
-  },
-}).describe(
-  "Semantic search through the configured provider (native Transformers.js or Smart Connections). Returns notes ranked by similarity, each with the line the match starts at (null when unresolvable, e.g. under Smart Connections). While the index is building, the error carries filesIndexed/filesTotal/percent and, when known, retryAfterSeconds.",
+  }).describe(
+    "Semantic search through the configured provider (native Transformers.js or Smart Connections). Returns notes ranked by similarity, each with the line the match starts at (null when unresolvable, e.g. under Smart Connections). While the index is building, the error carries filesIndexed/filesTotal/percent and, when known, retryAfterSeconds.",
+  ),
 );
 
 export type SearchVaultSmartContext = {
