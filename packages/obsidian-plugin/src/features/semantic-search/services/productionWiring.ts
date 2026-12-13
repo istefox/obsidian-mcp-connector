@@ -719,9 +719,36 @@ export async function wireSemanticSearch(
         rebuildPendingKeys.includes(activeRegistryKey))
     ) {
       _queuedRebuilds.add(activeRegistryKey);
+      const stale = staleProviderKeys.includes(activeRegistryKey);
       plugin.app.workspace.onLayoutReady(() => {
-        _queuedRebuilds.delete(activeRegistryKey);
-        state.startRebuildFor?.(activeRegistryKey);
+        // A stale store is replaced by the rebuild (prune, migration,
+        // rewrite). Record the rebuild owed first: if the start could not,
+        // try again now, and leave the old store intact if it still fails,
+        // so a crash cannot lose both the old index and the resume.
+        const recorded = stale
+          ? recordPendingRebuild(
+              ssAdapter,
+              embeddingsBaseDir,
+              activeRegistryKey,
+            )
+          : Promise.resolve();
+        recorded
+          .then(() => {
+            _queuedRebuilds.delete(activeRegistryKey);
+            state.startRebuildFor?.(activeRegistryKey);
+          })
+          .catch((err: unknown) => {
+            _queuedRebuilds.delete(activeRegistryKey);
+            const message = err instanceof Error ? err.message : String(err);
+            _rebuildErrors.set(activeRegistryKey, message);
+            logger.warn(
+              "semantic-search: stale index kept, rebuild not started",
+              {
+                providerKey: activeRegistryKey,
+                error: message,
+              },
+            );
+          });
       });
     }
 
@@ -858,6 +885,29 @@ export async function purgeExcludedFromStores(
  * needs no user confirmation. Extracted from wireSemanticSearch so this
  * (the riskiest startup path) is unit-testable with an in-memory adapter.
  */
+/**
+ * Write {@link rebuildPendingPath} and check it landed. Throws when it
+ * did not, so the caller can leave the store untouched.
+ */
+export async function recordPendingRebuild(
+  adapter: VaultAdapter,
+  baseDir: string,
+  key: string,
+): Promise<void> {
+  const pending = rebuildPendingPath(baseDir, key);
+  try {
+    await adapter.mkdir(`${baseDir}/${key}`);
+    await adapter.write(pending, "");
+    if (!(await adapter.exists(pending))) {
+      throw new Error("the marker is missing after its write");
+    }
+  } catch (err) {
+    throw new Error(
+      `could not record the rebuild on disk, so it did not start: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 export async function probeAndWipeStaleStores(
   registry: EmbeddingStoreRegistry,
   adapter: VaultAdapter,
@@ -908,13 +958,8 @@ export async function probeAndWipeStaleStores(
     // served (it is not marked ready), and the next start finds it
     // stale again and retries, where a wipe would leave it "never built".
     if (key !== "native-minilm-l6-v2") {
-      const pending = rebuildPendingPath(baseDir, key);
       try {
-        await adapter.mkdir(dirPath);
-        await adapter.write(pending, "");
-        if (!(await adapter.exists(pending))) {
-          throw new Error("the rebuild marker is missing after its write");
-        }
+        await recordPendingRebuild(adapter, baseDir, key);
       } catch (err) {
         logger.warn(
           "semantic-search: failed to record a pending rebuild, stale index kept",
