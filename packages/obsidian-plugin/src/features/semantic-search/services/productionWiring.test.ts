@@ -1142,6 +1142,40 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
     }
   });
 
+  test("resuming a current checkpoint needs no rebuild record, so a failing record write does not block it (#680, #694)", async () => {
+    const h = host();
+    addNotes("A", "B", "C");
+    await interruptRebuild(h);
+    // The checkpoint is at the current revision: the resume upserts into
+    // it and replaces nothing, and its incomplete marker keeps it unready
+    // across any further crash. No rebuild.pending is involved.
+    const write = h.mem.adapter.write;
+    let markerWrites = 0;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, DLC_KEY)) {
+        markerWrites++;
+        throw new Error("rebuild.pending is not expected here");
+      }
+      await write(path, data);
+    };
+    const model = standInModel();
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        await until(() => state.registry!.isReady(DLC_KEY));
+        expect(state.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(markerWrites).toBe(0);
+        expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(false);
+        expect(state.dlcRebuildErrors?.get(DLC_KEY)).toBeUndefined();
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
   test("a resume that cannot run (model not available) leaves the partial index unready and says why (#694)", async () => {
     const h = host();
     addNotes("A", "B", "C");

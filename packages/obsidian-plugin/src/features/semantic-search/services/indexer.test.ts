@@ -769,6 +769,55 @@ describe("live indexer", () => {
     expect(store.isBuildComplete()).toBe(true);
   });
 
+  test("an overlapping pass that reads a note keeps it from the other pass's end-of-pass drop (#694)", async () => {
+    const { vault } = makeVault({ "b.md": "bravo", "c.md": "charlie" });
+    const { embedder } = fakeEmbeddingProvider();
+    let parked!: () => void;
+    const parkedAt = new Promise<void>((r) => (parked = r));
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    let firstC = true;
+    const embed = embedder.embed;
+    embedder.embed = async (texts, role) => {
+      if (firstC && texts.some((t) => t.startsWith("charlie"))) {
+        firstC = false;
+        parked();
+        await released;
+      }
+      return embed(texts, role);
+    };
+    const read = vault.read;
+    let failOnce = true;
+    vault.read = async (path) => {
+      if (path === "b.md" && failOnce) {
+        failOnce = false;
+        throw new Error("EBUSY b.md");
+      }
+      return read(path);
+    };
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 5,
+    });
+    const first = indexer.start();
+    await parkedAt;
+    // A second pass (the Rebuild button) reads b.md fine.
+    const second = indexer.rebuildAll();
+    const end = Date.now() + 2000;
+    while (!store.hasRecords("b.md") && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(store.hasRecords("b.md")).toBe(true);
+    release();
+    await Promise.all([first, second]);
+    await indexer.stop();
+    expect(store.hasRecords("b.md")).toBe(true);
+    expect(store.unreadablePaths()).toEqual([]);
+  });
+
   test("a note the pass could not read but a live edit then indexed keeps its fresh records (#694)", async () => {
     const { vault, files, emit } = makeVault({
       "b.md": "bravo",

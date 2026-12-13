@@ -276,11 +276,13 @@ class LiveIndexerImpl implements SemanticIndexer {
   private timers = new Map<string, number>();
   private inFlight = new Map<string, Promise<boolean>>();
   /**
-   * Notes the running full pass could not read. A later successful read
-   * of one (a live edit) takes it out, so the end of the pass does not
-   * drop the records that read has just written.
+   * One set per running full pass: the notes that pass could not read.
+   * Passes can overlap (the start pass and the Rebuild button), so each
+   * keeps its own; a later successful read of a note (a live edit or
+   * another pass) takes it out of every one of them, so no pass drops
+   * the records that read has just written.
    */
-  private passUnreadable: Set<string> | null = null;
+  private passUnreadable = new Set<Set<string>>();
   private unsubs: Array<() => void> = [];
   private running = false;
   /**
@@ -414,7 +416,7 @@ class LiveIndexerImpl implements SemanticIndexer {
     });
     let skipped = 0;
     const unreadable = new Set<string>();
-    this.passUnreadable = unreadable;
+    this.passUnreadable.add(unreadable);
     // Notes the previous pass could not read: always read again.
     const retry = new Set(this.opts.store.unreadablePaths());
     const checkpoint = createRebuildCheckpointer({
@@ -431,32 +433,36 @@ class LiveIndexerImpl implements SemanticIndexer {
         await this.flushInFlight;
       },
     });
-    await runFiles({
-      files,
-      limit: () => this.opts.embedder.documentConcurrency?.() ?? 1,
-      stopped: () => epoch !== this.epoch,
-      checkpoint,
-      processFile: async (f) => {
-        // Session-start pass: a file whose persisted mtime matches and
-        // whose records are present is current — skip the read entirely.
-        // The hasRecords guard self-heals a stale sidecar (e.g. records
-        // discarded by sentinel recovery while mtimes survived a crash
-        // window elsewhere).
-        if (
-          !force &&
-          f.mtime !== undefined &&
-          f.mtime === this.opts.store.mtimeFor(f.path) &&
-          this.opts.store.hasRecords(f.path) &&
-          !retry.has(f.path)
-        ) {
-          skipped++;
-          return false;
-        }
-        if (!(await this.processFile(f.path, f.mtime))) unreadable.add(f.path);
-        return true;
-      },
-    });
-    if (this.passUnreadable === unreadable) this.passUnreadable = null;
+    try {
+      await runFiles({
+        files,
+        limit: () => this.opts.embedder.documentConcurrency?.() ?? 1,
+        stopped: () => epoch !== this.epoch,
+        checkpoint,
+        processFile: async (f) => {
+          // Session-start pass: a file whose persisted mtime matches and
+          // whose records are present is current — skip the read entirely.
+          // The hasRecords guard self-heals a stale sidecar (e.g. records
+          // discarded by sentinel recovery while mtimes survived a crash
+          // window elsewhere).
+          if (
+            !force &&
+            f.mtime !== undefined &&
+            f.mtime === this.opts.store.mtimeFor(f.path) &&
+            this.opts.store.hasRecords(f.path) &&
+            !retry.has(f.path)
+          ) {
+            skipped++;
+            return false;
+          }
+          if (!(await this.processFile(f.path, f.mtime)))
+            unreadable.add(f.path);
+          return true;
+        },
+      });
+    } finally {
+      this.passUnreadable.delete(unreadable);
+    }
     if (epoch !== this.epoch) return;
     // Every file of the vault was visited (a stop returned above, and
     // runFiles throws on an embedding failure): the store now vouches
@@ -548,7 +554,7 @@ class LiveIndexerImpl implements SemanticIndexer {
     let read: boolean;
     try {
       read = await next;
-      if (read) this.passUnreadable?.delete(path);
+      if (read) for (const set of this.passUnreadable) set.delete(path);
       // Schedule a debounced flush so the upsert/delete the file just
       // produced eventually reaches disk. Coalesces bursts.
       this.scheduleFlush();
