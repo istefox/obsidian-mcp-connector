@@ -13,6 +13,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 
 - **The plugin does less work before Obsidian finishes loading it.** Every tool's argument schema was built when `main.js` was evaluated, before `onload`. Each is now built the first time it is needed: on the first MCP request, or on a settings page that lists tool descriptions. Loading `main.js` measured about 85 ms less CPU and about 19 MB less heap (215 to 131 ms, 47 to 28 MB, Node 22, minimum of 15 runs); the first request pays about 55 ms once instead, after Obsidian has finished starting. The tool list clients receive is byte-identical (#629)
 
+### Fixed
+
+- **Every JSON response from the MCP server now carries a `Content-Length` and is never chunked.** #693 reports 200 responses on a 3.4.0 Windows install that advertised `Transfer-Encoding: chunked` while the body had no chunk framing, so strict clients failed to parse them. The cause has not been reproduced: on macOS, under both Bun and Node, every response read off the socket was validly framed. Both MCP transports could still send a JSON response chunked, because they write its head before its length is known (modern `server/discover` and the protocol-version 400s did). JSON responses are now buffered and sent with an explicit length, which every HTTP/1.1 client parses; the body is a single message that was already in memory. SSE streams are left alone and keep their chunked framing. Whether this fixes #693 is still to be confirmed by the reporter (#693)
+
+### Internal
+
+- **Regression tests for HTTP response framing.** #693 reports 200 responses that carry `Transfer-Encoding: chunked` with a body that is not chunk-framed. New tests read every response shape as raw socket bytes, directly and through the broker, and fail unless it is framed one valid way: legacy `initialize`, `tools/list` and the SSE `activate_tool` reply, modern `server/discover`, and the protocol-version 400s. A strict Node `http.request` client must also complete each one. They also check that JSON is never chunked and that SSE stays chunked (#693)
+
 ## [3.4.0] — 2026-12-04
 
 ### Changed
