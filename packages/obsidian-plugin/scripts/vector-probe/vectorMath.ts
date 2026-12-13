@@ -59,7 +59,13 @@ export function splitRows(
     dims?.length === 2 && typeof dims[1] === "number"
       ? dims[1]
       : data.length / rows;
-  if (!Number.isInteger(stride) || stride <= 0) {
+  // A declared row length that does not tile the buffer exactly would
+  // silently drop the tail or read zero-filled rows past the end.
+  if (
+    !Number.isInteger(stride) ||
+    stride <= 0 ||
+    rows * stride !== data.length
+  ) {
     throw new Error(
       `cannot split ${data.length} values into ${rows} rows of equal length`,
     );

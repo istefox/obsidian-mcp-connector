@@ -101,4 +101,11 @@ describe("splitRows", () => {
   test("refuses a tensor that does not divide into the rows", () => {
     expect(() => splitRows(data, 4)).toThrow("cannot split 6 values");
   });
+
+  test("refuses declared dims that do not cover the buffer exactly", () => {
+    // Fewer values than rows * stride: the last row would be cut short.
+    expect(() => splitRows(data, 3, [3, 3])).toThrow("cannot split 6 values");
+    // More values than rows * stride: the tail would be dropped.
+    expect(() => splitRows(data, 1, [1, 3])).toThrow("cannot split 6 values");
+  });
 });
