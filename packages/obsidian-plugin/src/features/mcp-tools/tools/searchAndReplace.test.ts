@@ -17,7 +17,7 @@ beforeEach(() => resetMockVault());
 
 describe("search_and_replace tool", () => {
   test("schema declares the tool name", () => {
-    expect(searchAndReplaceSchema.get("name")?.toString()).toContain(
+    expect(searchAndReplaceSchema.schema().get("name")?.toString()).toContain(
       "search_and_replace",
     );
   });

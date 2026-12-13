@@ -17,7 +17,7 @@ beforeEach(() => resetMockVault());
 
 describe("delete_active_file tool", () => {
   test("schema declares the tool name", () => {
-    expect(deleteActiveFileSchema.get("name")?.toString()).toContain(
+    expect(deleteActiveFileSchema.schema().get("name")?.toString()).toContain(
       "delete_active_file",
     );
   });

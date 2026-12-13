@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { TFile, type App } from "obsidian";
 import {
   DATE_REGEX_BY_PERIOD,
@@ -9,18 +10,24 @@ import {
 } from "$/features/mcp-tools/services/periodicNotesDetector";
 import { errorJson } from "../services/responseBuilders";
 
-export const getOrCreatePeriodicNoteSchema = type({
-  name: '"get_or_create_periodic_note"',
-  arguments: {
-    period: type('"daily"|"weekly"|"monthly"|"quarterly"|"yearly"').describe(
-      "Period granularity. For daily, `get_or_create_daily_note` is a shortcut.",
+export const getOrCreatePeriodicNoteSchema = lazyToolSchema(
+  "get_or_create_periodic_note",
+  () =>
+    type({
+      name: '"get_or_create_periodic_note"',
+      arguments: {
+        period: type(
+          '"daily"|"weekly"|"monthly"|"quarterly"|"yearly"',
+        ).describe(
+          "Period granularity. For daily, `get_or_create_daily_note` is a shortcut.",
+        ),
+        "date?": type("string").describe(
+          "Period-specific ISO date: daily `YYYY-MM-DD`, weekly `YYYY-Www`, monthly `YYYY-MM`, quarterly `YYYY-QN`, yearly `YYYY`. Default: the period containing today, host machine timezone.",
+        ),
+      },
+    }).describe(
+      "Reads the periodic note for `period` (and optional `date`), creating it if missing. Returns `{path, content, created}`. Uses the Daily/Periodic Notes plugin API when available (configured templates run); otherwise creates an empty file at the ISO path. For structured edits use `set_note_property` or `patch_vault_file` on the returned path.",
     ),
-    "date?": type("string").describe(
-      "Period-specific ISO date: daily `YYYY-MM-DD`, weekly `YYYY-Www`, monthly `YYYY-MM`, quarterly `YYYY-QN`, yearly `YYYY`. Default: the period containing today, host machine timezone.",
-    ),
-  },
-}).describe(
-  "Reads the periodic note for `period` (and optional `date`), creating it if missing. Returns `{path, content, created}`. Uses the Daily/Periodic Notes plugin API when available (configured templates run); otherwise creates an empty file at the ISO path. For structured edits use `set_note_property` or `patch_vault_file` on the returned path.",
 );
 
 export type GetOrCreatePeriodicNoteContext = {

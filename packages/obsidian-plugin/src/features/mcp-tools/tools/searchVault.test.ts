@@ -13,7 +13,9 @@ beforeEach(() => resetMockVault());
 
 describe("search_vault tool", () => {
   test("schema declares the tool name", () => {
-    expect(searchVaultSchema.get("name")?.toString()).toContain("search_vault");
+    expect(searchVaultSchema.schema().get("name")?.toString()).toContain(
+      "search_vault",
+    );
   });
 
   // DQL path — delegates to executeDataviewQueryHandler in-process

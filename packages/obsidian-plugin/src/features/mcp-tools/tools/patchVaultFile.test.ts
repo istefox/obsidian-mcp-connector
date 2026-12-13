@@ -13,7 +13,7 @@ beforeEach(() => resetMockVault());
 
 describe("patch_vault_file tool", () => {
   test("schema declares the tool name", () => {
-    expect(patchVaultFileSchema.get("name")?.toString()).toContain(
+    expect(patchVaultFileSchema.schema().get("name")?.toString()).toContain(
       "patch_vault_file",
     );
   });

@@ -70,7 +70,7 @@ function headings(): void {
 
 describe("ensure_block_id", () => {
   test("schema declares the tool name", () => {
-    expect(ensureBlockIdSchema.get("name").toString()).toContain(
+    expect(ensureBlockIdSchema.schema().get("name").toString()).toContain(
       "ensure_block_id",
     );
   });

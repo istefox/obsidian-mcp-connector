@@ -1,22 +1,27 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 import { readResolvedLinks, readUnresolvedLinks } from "../services/fileKind";
 import { comparePaths } from "../services/pathUtils";
 
-export const getBacklinksSchema = type({
-  name: '"get_backlinks"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path of the target file. The tool returns every file that links to this path.",
-    ),
-    "includeUnresolved?": type("boolean").describe(
-      "When `true`, also includes sources whose link does not resolve (typo or broken-link sources matching by path or filename). Default `false`: unresolved backlinks are usually noise.",
-    ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Lists every file linking to the target, with per-source link count, sorted by count descending. Works even if the target does not exist (backlinks can outlive it). Read-only.",
+export const getBacklinksSchema = lazyToolSchema("get_backlinks", () =>
+  type({
+    name: '"get_backlinks"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path of the target file. The tool returns every file that links to this path.",
+      ),
+      "includeUnresolved?": type("boolean").describe(
+        "When `true`, also includes sources whose link does not resolve (typo or broken-link sources matching by path or filename). Default `false`: unresolved backlinks are usually noise.",
+      ),
+      "limit?": type("number>0").describe(
+        "Max results returned (default 200).",
+      ),
+    },
+  }).describe(
+    "Lists every file linking to the target, with per-source link count, sorted by count descending. Works even if the target does not exist (backlinks can outlive it). Read-only.",
+  ),
 );
 
 export type GetBacklinksContext = {

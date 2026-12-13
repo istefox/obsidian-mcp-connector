@@ -1,15 +1,18 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson } from "../services/responseBuilders";
 
-export const getNoteOutlineSchema = type({
-  name: '"get_note_outline"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the note."),
-  },
-}).describe(
-  "Returns the structured heading outline of a note: level (1–6), heading text, 1-based line number, and the literal heading text as the link anchor. Empty array when the note has no headings. Use the anchors to construct `[[note#heading]]` links. Reads from Obsidian's metadata cache (no file I/O). Always read-only.",
+export const getNoteOutlineSchema = lazyToolSchema("get_note_outline", () =>
+  type({
+    name: '"get_note_outline"',
+    arguments: {
+      path: type("string>0").describe("Vault-relative path to the note."),
+    },
+  }).describe(
+    "Returns the structured heading outline of a note: level (1–6), heading text, 1-based line number, and the literal heading text as the link anchor. Empty array when the note has no headings. Use the anchors to construct `[[note#heading]]` links. Reads from Obsidian's metadata cache (no file I/O). Always read-only.",
+  ),
 );
 
 export type GetNoteOutlineContext = {

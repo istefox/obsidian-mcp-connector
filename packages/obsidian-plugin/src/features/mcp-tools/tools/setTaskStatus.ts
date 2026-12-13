@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { fsErrorMessage } from "../services/fsErrorMessage";
@@ -10,27 +11,29 @@ import {
 } from "../services/taskLine";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 
-export const setTaskStatusSchema = type({
-  name: '"set_task_status"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path of the markdown file.",
-    ),
-    line: type("number.integer>=0").describe(
-      "0-indexed line of the task, as returned by `list_tasks` or a search hit.",
-    ),
-    status: type('"open" | "done"').describe(
-      "`open` writes `[ ]`; `done` writes `[x]`, or the `marker` character when given.",
-    ),
-    "marker?": type("string==1").describe(
-      'Custom single-character status to write instead of `x` when `status` is `done`, e.g. "/" (in progress), "-" (cancelled), ">" (forwarded). Must not be a space.',
-    ),
-    "expectedText?": type("string").describe(
-      "Precondition: the task text currently on that line (what `list_tasks` returned as `text`). The write is refused with `stale_precondition` if it differs, so a note that moved since you listed it is not changed by accident.",
-    ),
-  },
-}).describe(
-  "Ticks or unticks one markdown task in place: only the status character inside `[ ]` changes, indentation, list marker and text are kept byte for byte. The line must be a task (`- [ ] ...`, `1. [x] ...`); anything else is refused. Atomic write through Obsidian's `vault.process`. Returns the previous and new marker and the task text.",
+export const setTaskStatusSchema = lazyToolSchema("set_task_status", () =>
+  type({
+    name: '"set_task_status"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path of the markdown file.",
+      ),
+      line: type("number.integer>=0").describe(
+        "0-indexed line of the task, as returned by `list_tasks` or a search hit.",
+      ),
+      status: type('"open" | "done"').describe(
+        "`open` writes `[ ]`; `done` writes `[x]`, or the `marker` character when given.",
+      ),
+      "marker?": type("string==1").describe(
+        'Custom single-character status to write instead of `x` when `status` is `done`, e.g. "/" (in progress), "-" (cancelled), ">" (forwarded). Must not be a space.',
+      ),
+      "expectedText?": type("string").describe(
+        "Precondition: the task text currently on that line (what `list_tasks` returned as `text`). The write is refused with `stale_precondition` if it differs, so a note that moved since you listed it is not changed by accident.",
+      ),
+    },
+  }).describe(
+    "Ticks or unticks one markdown task in place: only the status character inside `[ ]` changes, indentation, list marker and text are kept byte for byte. The line must be a task (`- [ ] ...`, `1. [x] ...`); anything else is refused. Atomic write through Obsidian's `vault.process`. Returns the previous and new marker and the task text.",
+  ),
 );
 
 export type SetTaskStatusContext = {

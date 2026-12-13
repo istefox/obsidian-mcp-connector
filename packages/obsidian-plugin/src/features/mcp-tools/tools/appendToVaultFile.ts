@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
@@ -6,16 +7,20 @@ import { normalizeAppendBody } from "$/features/mcp-tools/services/patchHelpers"
 import { ensureParentFolderExists } from "$/features/mcp-tools/services/ensureFolderExists";
 import { withVaultWriteLock } from "$/features/mcp-tools/services/vaultWriteLock";
 
-export const appendToVaultFileSchema = type({
-  name: '"append_to_vault_file"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path. Any missing parent directories are created automatically when the file does not exist.",
+export const appendToVaultFileSchema = lazyToolSchema(
+  "append_to_vault_file",
+  () =>
+    type({
+      name: '"append_to_vault_file"',
+      arguments: {
+        path: type("string>0").describe(
+          "Vault-relative path. Any missing parent directories are created automatically when the file does not exist.",
+        ),
+        content: type("string").describe("Markdown content to append."),
+      },
+    }).describe(
+      "Appends content to a vault file. Creates the file (and any missing parent directories) if it does not exist.",
     ),
-    content: type("string").describe("Markdown content to append."),
-  },
-}).describe(
-  "Appends content to a vault file. Creates the file (and any missing parent directories) if it does not exist.",
 );
 
 export type AppendToVaultFileContext = {

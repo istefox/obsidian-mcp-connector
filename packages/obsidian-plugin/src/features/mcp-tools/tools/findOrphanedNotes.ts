@@ -1,18 +1,25 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { logger } from "$/shared/logger";
 import { isUnderFolder, normalizeFolderEntry } from "$/shared/pathPolicy";
 
-export const findOrphanedNotesSchema = type({
-  name: '"find_orphaned_notes"',
-  arguments: {
-    "exclude_folders?": type("string[]").describe(
-      'Vault-relative folder prefixes whose notes are omitted from the orphan list. Default: `["templates","attachments","_archive"]`. Links FROM excluded folders still count as incoming references — they do not make a note an orphan.',
+export const findOrphanedNotesSchema = lazyToolSchema(
+  "find_orphaned_notes",
+  () =>
+    type({
+      name: '"find_orphaned_notes"',
+      arguments: {
+        "exclude_folders?": type("string[]").describe(
+          'Vault-relative folder prefixes whose notes are omitted from the orphan list. Default: `["templates","attachments","_archive"]`. Links FROM excluded folders still count as incoming references — they do not make a note an orphan.',
+        ),
+        "limit?": type("number>0").describe(
+          "Max results returned (default 200).",
+        ),
+      },
+    }).describe(
+      "Returns all markdown notes that have zero incoming resolved links from any vault file. Notes in excluded folders (this tool's own `exclude_folders`, or any folder hidden vault-wide) are omitted from the output, but their outgoing links still count toward other notes' reference status.",
     ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Returns all markdown notes that have zero incoming resolved links from any vault file. Notes in excluded folders (this tool's own `exclude_folders`, or any folder hidden vault-wide) are omitted from the output, but their outgoing links still count toward other notes' reference status.",
 );
 
 export type FindOrphanedNotesContext = {

@@ -1,26 +1,32 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 import { coerceJsonEncodedArray, isInvalidKey } from "../services/propertyKeys";
 
-const propertyValue = type(
-  "string | number | boolean | string[] | number[] | null",
-);
+// A string definition, not a module-scope `type()`, so it compiles with
+// the tool's schema on first use instead of at load (#629).
+const PROPERTY_VALUE =
+  "string | number | boolean | string[] | number[] | null" as const;
 
-export const updateNotePropertiesSchema = type({
-  name: '"update_note_properties"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the note."),
-    "set?": type({ "[string]": propertyValue }).describe(
-      "Keys to write with their values: string, number, boolean, homogeneous list of strings or numbers (dates as ISO 8601 strings), or `null` to remove that key. Existing keys are overwritten, others are left alone.",
+export const updateNotePropertiesSchema = lazyToolSchema(
+  "update_note_properties",
+  () =>
+    type({
+      name: '"update_note_properties"',
+      arguments: {
+        path: type("string>0").describe("Vault-relative path to the note."),
+        "set?": type({ "[string]": PROPERTY_VALUE }).describe(
+          "Keys to write with their values: string, number, boolean, homogeneous list of strings or numbers (dates as ISO 8601 strings), or `null` to remove that key. Existing keys are overwritten, others are left alone.",
+        ),
+        "remove?": type("string[]").describe(
+          "Keys to remove. A key that is absent is skipped, not an error.",
+        ),
+      },
+    }).describe(
+      'Sets and/or removes several frontmatter keys on one note in a single atomic `processFrontMatter` write: one call, one file version, one undo step, instead of a `set_note_property` call per key. Creates the frontmatter block if missing. Keys not named are untouched; to replace the whole block use `patch_vault_file` with `targetType: "frontmatter"`.',
     ),
-    "remove?": type("string[]").describe(
-      "Keys to remove. A key that is absent is skipped, not an error.",
-    ),
-  },
-}).describe(
-  'Sets and/or removes several frontmatter keys on one note in a single atomic `processFrontMatter` write: one call, one file version, one undo step, instead of a `set_note_property` call per key. Creates the frontmatter block if missing. Keys not named are untouched; to replace the whole block use `patch_vault_file` with `targetType: "frontmatter"`.',
 );
 
 export type PropertyValue =

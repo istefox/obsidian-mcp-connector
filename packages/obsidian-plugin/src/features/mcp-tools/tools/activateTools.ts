@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successText } from "../services/responseBuilders";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { ToolLoadingManager } from "$/features/adaptive-tool-loading/toolLoadingManager";
@@ -9,18 +10,20 @@ import {
 import type { PluginDataLike, ToolScope } from "$/shared/types";
 import type { RegistryLike } from "$/features/adaptive-tool-loading/types";
 
-export const activateToolsSchema = type({
-  name: '"activate_tools"',
-  arguments: {
-    names: type("string[]").describe(
-      "Exact names of the tools to activate, in one batch.",
-    ),
-    "persist?": type("boolean").describe(
-      "If true, write the promotions to data.json so they survive plugin reloads. Defaults to false (in-memory until the plugin reloads, available immediately).",
-    ),
-  },
-}).describe(
-  "Promotes several inactive tools to active status in ONE call, refreshing the client's tool list once instead of once per tool. Prefer it over repeated `activate_tool` calls. Run `tool_catalog` first for the available names. With persist=true the promotions survive plugin reloads.",
+export const activateToolsSchema = lazyToolSchema("activate_tools", () =>
+  type({
+    name: '"activate_tools"',
+    arguments: {
+      names: type("string[]").describe(
+        "Exact names of the tools to activate, in one batch.",
+      ),
+      "persist?": type("boolean").describe(
+        "If true, write the promotions to data.json so they survive plugin reloads. Defaults to false (in-memory until the plugin reloads, available immediately).",
+      ),
+    },
+  }).describe(
+    "Promotes several inactive tools to active status in ONE call, refreshing the client's tool list once instead of once per tool. Prefer it over repeated `activate_tool` calls. Run `tool_catalog` first for the available names. With persist=true the promotions survive plugin reloads.",
+  ),
 );
 
 type Outcome = "activated" | "already_active" | "not_found" | "not_allowed";

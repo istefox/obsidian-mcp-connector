@@ -1,21 +1,24 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 import { apply as applyJsonLogic } from "json-logic-js";
 import { executeDataviewQueryHandler } from "./executeDataviewQuery";
 
-export const searchVaultSchema = type({
-  name: '"search_vault"',
-  arguments: {
-    query: type("string>0").describe(
-      "Dataview DQL query (e.g. 'TABLE FROM \"Notes\"') or JsonLogic expression (JSON string).",
-    ),
-    "queryType?": type('"dataview"|"jsonlogic"').describe(
-      "Query language. Default: dataview.",
-    ),
-  },
-}).describe(
-  "Run a Dataview DQL or JsonLogic query against the vault. DQL requires the Dataview community plugin (`dataview_not_installed` if absent) and returns its native query result. JsonLogic filters all vault markdown files by frontmatter/tags/path using a rule passed as a JSON string, and returns a JSON array of matching `{path}` objects.",
+export const searchVaultSchema = lazyToolSchema("search_vault", () =>
+  type({
+    name: '"search_vault"',
+    arguments: {
+      query: type("string>0").describe(
+        "Dataview DQL query (e.g. 'TABLE FROM \"Notes\"') or JsonLogic expression (JSON string).",
+      ),
+      "queryType?": type('"dataview"|"jsonlogic"').describe(
+        "Query language. Default: dataview.",
+      ),
+    },
+  }).describe(
+    "Run a Dataview DQL or JsonLogic query against the vault. DQL requires the Dataview community plugin (`dataview_not_installed` if absent) and returns its native query result. JsonLogic filters all vault markdown files by frontmatter/tags/path using a rule passed as a JSON string, and returns a JSON array of matching `{path}` objects.",
+  ),
 );
 
 export type SearchVaultContext = {

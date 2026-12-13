@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { TFile, type App } from "obsidian";
 import { errorJson, successText } from "../services/responseBuilders";
 import { withVaultWriteLock } from "$/features/mcp-tools/services/vaultWriteLock";
@@ -6,18 +7,20 @@ import { checkWholeFilePrecondition } from "$/features/mcp-tools/services/wholeF
 import { resolveRequireWritePreconditions } from "$/features/mcp-tools/services/writePreconditionSetting";
 import type McpToolsPlugin from "$/main";
 
-export const deleteVaultFileSchema = type({
-  name: '"delete_vault_file"',
-  arguments: {
-    path: type("string>0").describe(
-      "Vault-relative path of the file to delete. Must be a file: a folder path is refused, use delete_vault_directory for folders.",
-    ),
-    "expectedContent?": type("string").describe(
-      "The whole current content of the file, as read via get_vault_file. When it no longer matches, the delete is refused instead of removing a change you have not seen. Whitespace-insensitive. Mandatory if this vault requires write preconditions.",
-    ),
-  },
-}).describe(
-  "Deletes a file from the vault, through the vault's 'Deleted files' setting (trash or permanent). Refuses folders. Optionally guarded by expectedContent.",
+export const deleteVaultFileSchema = lazyToolSchema("delete_vault_file", () =>
+  type({
+    name: '"delete_vault_file"',
+    arguments: {
+      path: type("string>0").describe(
+        "Vault-relative path of the file to delete. Must be a file: a folder path is refused, use delete_vault_directory for folders.",
+      ),
+      "expectedContent?": type("string").describe(
+        "The whole current content of the file, as read via get_vault_file. When it no longer matches, the delete is refused instead of removing a change you have not seen. Whitespace-insensitive. Mandatory if this vault requires write preconditions.",
+      ),
+    },
+  }).describe(
+    "Deletes a file from the vault, through the vault's 'Deleted files' setting (trash or permanent). Refuses folders. Optionally guarded by expectedContent.",
+  ),
 );
 
 export type DeleteVaultFileContext = {

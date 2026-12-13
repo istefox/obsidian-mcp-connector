@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson } from "../services/responseBuilders";
 import {
   applyPatch,
@@ -7,28 +8,30 @@ import {
 import type McpToolsPlugin from "$/main";
 import { resolveRequireWritePreconditions } from "$/features/mcp-tools/services/writePreconditionSetting";
 
-export const patchActiveFileSchema = type({
-  name: '"patch_active_file"',
-  arguments: {
-    operation: '"append"|"prepend"|"replace"',
-    targetType: '"heading"|"block"|"frontmatter"',
-    target: type("string>0").describe(
-      "Heading name, block id, or frontmatter key (depending on targetType).",
-    ),
-    content: type("string").describe(
-      "Content to apply (semantics depend on operation+targetType).",
-    ),
-    "targetDelimiter?": "string",
-    "createTargetIfMissing?": "boolean",
-    "allowRootHeadings?": type("boolean").describe(
-      "When true, allow targeting an H2-or-deeper heading with no H1 parent even when the document has an H1 elsewhere (the ambiguous case the H2-root guard rejects with createTargetIfMissing=false). Files with no H1 at all are accepted without this flag. Default false.",
-    ),
-    "expectedContent?": type("string").describe(
-      "For operation=replace only: the text you believe currently occupies the target. When it no longer matches, the patch is refused instead of overwriting a change you have not seen. Whitespace-insensitive. Ignored for append/prepend.",
-    ),
-  },
-}).describe(
-  "Patches the currently active note relative to a heading, block reference, or frontmatter key.",
+export const patchActiveFileSchema = lazyToolSchema("patch_active_file", () =>
+  type({
+    name: '"patch_active_file"',
+    arguments: {
+      operation: '"append"|"prepend"|"replace"',
+      targetType: '"heading"|"block"|"frontmatter"',
+      target: type("string>0").describe(
+        "Heading name, block id, or frontmatter key (depending on targetType).",
+      ),
+      content: type("string").describe(
+        "Content to apply (semantics depend on operation+targetType).",
+      ),
+      "targetDelimiter?": "string",
+      "createTargetIfMissing?": "boolean",
+      "allowRootHeadings?": type("boolean").describe(
+        "When true, allow targeting an H2-or-deeper heading with no H1 parent even when the document has an H1 elsewhere (the ambiguous case the H2-root guard rejects with createTargetIfMissing=false). Files with no H1 at all are accepted without this flag. Default false.",
+      ),
+      "expectedContent?": type("string").describe(
+        "For operation=replace only: the text you believe currently occupies the target. When it no longer matches, the patch is refused instead of overwriting a change you have not seen. Whitespace-insensitive. Ignored for append/prepend.",
+      ),
+    },
+  }).describe(
+    "Patches the currently active note relative to a heading, block reference, or frontmatter key.",
+  ),
 );
 
 export type PatchActiveFileContext = {

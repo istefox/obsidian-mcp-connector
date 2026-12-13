@@ -16,7 +16,7 @@ beforeEach(() => resetMockVault());
 
 describe("find_orphaned_notes tool", () => {
   test("schema declares the tool name", () => {
-    expect(findOrphanedNotesSchema.get("name")?.toString()).toContain(
+    expect(findOrphanedNotesSchema.schema().get("name")?.toString()).toContain(
       "find_orphaned_notes",
     );
   });

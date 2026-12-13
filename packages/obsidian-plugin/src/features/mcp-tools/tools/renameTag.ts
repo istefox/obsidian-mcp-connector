@@ -1,31 +1,34 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App, TFile } from "obsidian";
 import { fsErrorMessage } from "../services/fsErrorMessage";
 import { errorJson, successJson } from "../services/responseBuilders";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 import { comparePaths } from "../services/pathUtils";
 
-export const renameTagSchema = type({
-  name: '"rename_tag"',
-  arguments: {
-    tag: type("string>0").describe(
-      "Tag to rename, leading `#` optional, matched case-insensitively (Obsidian tags are).",
-    ),
-    newTag: type("string>0").describe(
-      "New tag name, leading `#` optional. Letters, digits, `_`, `-` and `/` only, at least one non-digit.",
-    ),
-    "includeNested?": type("boolean").describe(
-      "When `true` (default) `#project` also renames `#project/active` to `#new/active`. `false` renames the exact tag only.",
-    ),
-    "scope?": type("string[]").describe(
-      "Vault-relative folder or file paths to restrict the rename to. Default: the whole vault.",
-    ),
-    "dry_run?": type("boolean").describe(
-      "`true` (default) only reports what would change. Pass `false` to write.",
-    ),
-  },
-}).describe(
-  "Renames a tag everywhere: inline `#tag` occurrences (found through the metadata cache, so code blocks, URLs and headings that merely contain the word are left alone) and `tags`/`tag` frontmatter, nested tags following by default. Dry run by default; pass `dry_run: false` to apply. Returns per-file replacement counts.",
+export const renameTagSchema = lazyToolSchema("rename_tag", () =>
+  type({
+    name: '"rename_tag"',
+    arguments: {
+      tag: type("string>0").describe(
+        "Tag to rename, leading `#` optional, matched case-insensitively (Obsidian tags are).",
+      ),
+      newTag: type("string>0").describe(
+        "New tag name, leading `#` optional. Letters, digits, `_`, `-` and `/` only, at least one non-digit.",
+      ),
+      "includeNested?": type("boolean").describe(
+        "When `true` (default) `#project` also renames `#project/active` to `#new/active`. `false` renames the exact tag only.",
+      ),
+      "scope?": type("string[]").describe(
+        "Vault-relative folder or file paths to restrict the rename to. Default: the whole vault.",
+      ),
+      "dry_run?": type("boolean").describe(
+        "`true` (default) only reports what would change. Pass `false` to write.",
+      ),
+    },
+  }).describe(
+    "Renames a tag everywhere: inline `#tag` occurrences (found through the metadata cache, so code blocks, URLs and headings that merely contain the word are left alone) and `tags`/`tag` frontmatter, nested tags following by default. Dry run by default; pass `dry_run: false` to apply. Returns per-file replacement counts.",
+  ),
 );
 
 export type RenameTagContext = {

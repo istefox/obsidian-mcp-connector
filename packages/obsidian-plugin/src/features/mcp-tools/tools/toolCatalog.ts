@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successText } from "../services/responseBuilders";
 import {
   isActiveFor,
@@ -7,11 +8,13 @@ import {
 import type { RegistryLike } from "$/features/adaptive-tool-loading/types";
 import type { PluginReadLike, ToolScope } from "$/shared/types";
 
-export const toolCatalogSchema = type({
-  name: '"tool_catalog"',
-  arguments: {},
-}).describe(
-  "Lists all available MCP tools with their status (active/inactive/promoted/unavailable), call count, and description for inactive tools. Use this to discover which tools are currently loaded and which can be activated. Call counts are vault-wide, not per client.",
+export const toolCatalogSchema = lazyToolSchema("tool_catalog", () =>
+  type({
+    name: '"tool_catalog"',
+    arguments: {},
+  }).describe(
+    "Lists all available MCP tools with their status (active/inactive/promoted/unavailable), call count, and description for inactive tools. Use this to discover which tools are currently loaded and which can be activated. Call counts are vault-wide, not per client.",
+  ),
 );
 
 type ToolEntry = {

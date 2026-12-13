@@ -1,18 +1,21 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { successText } from "../services/responseBuilders";
 import type { App, TFile } from "obsidian";
 import { createExclusionFilter } from "$/shared/isUserIgnored";
 import { comparePaths } from "../services/pathUtils";
 
-export const getRecentFilesSchema = type({
-  name: '"get_recent_files"',
-  arguments: {
-    "limit?": type("1<=number.integer<=100").describe(
-      "Maximum number of files to return (1-100, default 20). Values outside this range, zero, negative, or non-integer numbers are rejected at schema validation.",
-    ),
-  },
-}).describe(
-  "Returns the most recently modified markdown files in the vault, ordered by `mtime` descending with a `path` ascending tiebreaker. Each entry includes `path`, `mtime`, `ctime` (Unix epoch milliseconds), and `size` (bytes). Markdown only, and files excluded in Obsidian's `Files & Links → Excluded files` are omitted.",
+export const getRecentFilesSchema = lazyToolSchema("get_recent_files", () =>
+  type({
+    name: '"get_recent_files"',
+    arguments: {
+      "limit?": type("1<=number.integer<=100").describe(
+        "Maximum number of files to return (1-100, default 20). Values outside this range, zero, negative, or non-integer numbers are rejected at schema validation.",
+      ),
+    },
+  }).describe(
+    "Returns the most recently modified markdown files in the vault, ordered by `mtime` descending with a `path` ascending tiebreaker. Each entry includes `path`, `mtime`, `ctime` (Unix epoch milliseconds), and `size` (bytes). Markdown only, and files excluded in Obsidian's `Files & Links → Excluded files` are omitted.",
+  ),
 );
 
 export type GetRecentFilesContext = {

@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import { compileSafeRegex, makeScopeFilter } from "../services/safeRegex";
 import type { App } from "obsidian";
@@ -12,33 +13,37 @@ const DEFAULT_CONTEXT = 100;
 const DEFAULT_LIMIT = 50;
 const DEFAULT_MAX_MATCHES_PER_FILE = 5;
 
-export const searchVaultSimpleSchema = type({
-  name: '"search_vault_simple"',
-  arguments: {
-    query: type("string>0").describe(
-      "Text to search for. A literal substring by default; a JavaScript regex source (no surrounding `/`) when `regex` is `true`.",
+export const searchVaultSimpleSchema = lazyToolSchema(
+  "search_vault_simple",
+  () =>
+    type({
+      name: '"search_vault_simple"',
+      arguments: {
+        query: type("string>0").describe(
+          "Text to search for. A literal substring by default; a JavaScript regex source (no surrounding `/`) when `regex` is `true`.",
+        ),
+        "regex?": type("boolean").describe(
+          "When `true`, `query` is a JavaScript regular expression (`g` is added for you; `i` unless `caseSensitive`). Patterns with nested quantifiers are refused (`unsafe_regex`). Default `false`.",
+        ),
+        "caseSensitive?": type("boolean").describe(
+          "When `true`, letter case must match. Default `false`.",
+        ),
+        "scope?": type("string[]").describe(
+          "Restrict the search to these vault-relative file paths (with or without `.md`) or folders (recursive). Omitted: the whole vault.",
+        ),
+        "contextLength?": type("number.integer>=0").describe(
+          "Characters of context to include before/after each match. Default 100.",
+        ),
+        "limit?": type("number.integer>=1").describe(
+          "Max number of files to return matches from. Default 50.",
+        ),
+        "maxMatchesPerFile?": type("number.integer>=1").describe(
+          "Max number of matches to return per file. Default 5.",
+        ),
+      },
+    }).describe(
+      "Text search across the vault's markdown files, or a `scope` of files and folders: case-insensitive literal substring by default, `caseSensitive`, or a JavaScript `regex`. Returns each matching file with context per hit, including the 0-indexed start line and, for regex, the matched `text`.",
     ),
-    "regex?": type("boolean").describe(
-      "When `true`, `query` is a JavaScript regular expression (`g` is added for you; `i` unless `caseSensitive`). Patterns with nested quantifiers are refused (`unsafe_regex`). Default `false`.",
-    ),
-    "caseSensitive?": type("boolean").describe(
-      "When `true`, letter case must match. Default `false`.",
-    ),
-    "scope?": type("string[]").describe(
-      "Restrict the search to these vault-relative file paths (with or without `.md`) or folders (recursive). Omitted: the whole vault.",
-    ),
-    "contextLength?": type("number.integer>=0").describe(
-      "Characters of context to include before/after each match. Default 100.",
-    ),
-    "limit?": type("number.integer>=1").describe(
-      "Max number of files to return matches from. Default 50.",
-    ),
-    "maxMatchesPerFile?": type("number.integer>=1").describe(
-      "Max number of matches to return per file. Default 5.",
-    ),
-  },
-}).describe(
-  "Text search across the vault's markdown files, or a `scope` of files and folders: case-insensitive literal substring by default, `caseSensitive`, or a JavaScript `regex`. Returns each matching file with context per hit, including the 0-indexed start line and, for regex, the matched `text`.",
 );
 
 export type SearchVaultSimpleContext = {

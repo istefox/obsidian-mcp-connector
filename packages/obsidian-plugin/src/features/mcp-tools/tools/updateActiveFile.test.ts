@@ -15,7 +15,7 @@ beforeEach(() => resetMockVault());
 
 describe("update_active_file tool", () => {
   test("schema declares the tool name", () => {
-    const name = updateActiveFileSchema.get("name");
+    const name = updateActiveFileSchema.schema().get("name");
     expect(name?.toString()).toContain("update_active_file");
   });
 
@@ -98,7 +98,7 @@ describe("update_active_file tool", () => {
 
   test("schema requires content argument", () => {
     // Test that omitting content fails ArkType validation
-    const schema = updateActiveFileSchema;
+    const schema = updateActiveFileSchema.schema();
     const result = schema({ name: "update_active_file", arguments: {} });
     // ArkType returns errors as a property when validation fails
     expect(

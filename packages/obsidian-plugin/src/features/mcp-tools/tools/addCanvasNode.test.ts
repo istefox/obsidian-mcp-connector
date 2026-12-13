@@ -13,7 +13,7 @@ beforeEach(() => resetMockVault());
 
 describe("add_canvas_node tool", () => {
   test("schema declares the tool name", () => {
-    expect(addCanvasNodeSchema.get("name")?.toString()).toContain(
+    expect(addCanvasNodeSchema.schema().get("name")?.toString()).toContain(
       "add_canvas_node",
     );
   });

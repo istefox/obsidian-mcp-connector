@@ -20,7 +20,9 @@ async function run(path: string) {
 
 describe("get_file_info", () => {
   test("schema declares the tool name", () => {
-    expect(getFileInfoSchema.get("name").toString()).toContain("get_file_info");
+    expect(getFileInfoSchema.schema().get("name").toString()).toContain(
+      "get_file_info",
+    );
   });
 
   test("describes a markdown note from stat, links and the metadata cache", async () => {

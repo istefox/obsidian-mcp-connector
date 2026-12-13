@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { successText } from "../services/responseBuilders";
 import { getTagCounts } from "./listTags";
@@ -9,18 +10,20 @@ const DEFAULT_TOP_TAGS_LIMIT = 20;
 const DEFAULT_RECENT_FILES_LIMIT = 10;
 const TOP_FOLDERS_CAP = 20;
 
-export const getVaultOverviewSchema = type({
-  name: '"get_vault_overview"',
-  arguments: {
-    "topTagsLimit?": type("1<=number.integer<=100").describe(
-      "Max tags in topTags (default 20).",
-    ),
-    "recentFilesLimit?": type("1<=number.integer<=50").describe(
-      "Max files in recentFiles (default 10).",
-    ),
-  },
-}).describe(
-  "One-call snapshot of the vault: active file, total note count, top-level folder distribution, top tags, and most recently modified notes. A bounded snapshot, not a paginated listing — call list_tags or get_recent_files directly for more than the snapshot ceiling.",
+export const getVaultOverviewSchema = lazyToolSchema("get_vault_overview", () =>
+  type({
+    name: '"get_vault_overview"',
+    arguments: {
+      "topTagsLimit?": type("1<=number.integer<=100").describe(
+        "Max tags in topTags (default 20).",
+      ),
+      "recentFilesLimit?": type("1<=number.integer<=50").describe(
+        "Max files in recentFiles (default 10).",
+      ),
+    },
+  }).describe(
+    "One-call snapshot of the vault: active file, total note count, top-level folder distribution, top tags, and most recently modified notes. A bounded snapshot, not a paginated listing — call list_tags or get_recent_files directly for more than the snapshot ceiling.",
+  ),
 );
 
 export type GetVaultOverviewContext = {

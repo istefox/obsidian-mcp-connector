@@ -15,7 +15,7 @@ beforeEach(() => resetMockVault());
 
 describe("append_to_vault_file tool", () => {
   test("schema declares the tool name", () => {
-    expect(appendToVaultFileSchema.get("name")?.toString()).toContain(
+    expect(appendToVaultFileSchema.schema().get("name")?.toString()).toContain(
       "append_to_vault_file",
     );
   });

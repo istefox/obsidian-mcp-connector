@@ -1,18 +1,23 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successJson } from "../services/responseBuilders";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 
-export const deleteNotePropertySchema = type({
-  name: '"delete_note_property"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the note."),
-    key: type("string>0").describe(
-      "Top-level frontmatter (YAML) key to remove.",
+export const deleteNotePropertySchema = lazyToolSchema(
+  "delete_note_property",
+  () =>
+    type({
+      name: '"delete_note_property"',
+      arguments: {
+        path: type("string>0").describe("Vault-relative path to the note."),
+        key: type("string>0").describe(
+          "Top-level frontmatter (YAML) key to remove.",
+        ),
+      },
+    }).describe(
+      "Removes a single frontmatter (note property) key from a vault note via Obsidian's atomic `processFrontMatter` API. Idempotent: deleting a key that is absent (or a note with no frontmatter) succeeds as a no-op. To clear a key you can also call `set_note_property` with `value: null`.",
     ),
-  },
-}).describe(
-  "Removes a single frontmatter (note property) key from a vault note via Obsidian's atomic `processFrontMatter` API. Idempotent: deleting a key that is absent (or a note with no frontmatter) succeeds as a no-op. To clear a key you can also call `set_note_property` with `value: null`.",
 );
 
 export type DeleteNotePropertyContext = {

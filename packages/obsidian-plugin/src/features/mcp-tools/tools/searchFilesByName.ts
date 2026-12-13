@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import {
   parseFrontMatterAliases,
   prepareFuzzySearch,
@@ -13,24 +14,28 @@ import { NOTE_EXTENSIONS } from "../services/fileKind";
 import { folderPrefix } from "../services/pathUtils";
 import { errorJson, successJson } from "../services/responseBuilders";
 
-export const searchFilesByNameSchema = type({
-  name: '"search_files_by_name"',
-  arguments: {
-    query: type("string>0").describe(
-      "What you would type in Obsidian's quick switcher: a fragment of a file name, path or alias. Fuzzy, case-insensitive, characters may be non-contiguous.",
+export const searchFilesByNameSchema = lazyToolSchema(
+  "search_files_by_name",
+  () =>
+    type({
+      name: '"search_files_by_name"',
+      arguments: {
+        query: type("string>0").describe(
+          "What you would type in Obsidian's quick switcher: a fragment of a file name, path or alias. Fuzzy, case-insensitive, characters may be non-contiguous.",
+        ),
+        "folder?": type("string>0").describe(
+          "Vault-relative folder. Only files under it (recursively) are candidates.",
+        ),
+        "includeAttachments?": type("boolean").describe(
+          "When `true`, attachments (images, PDFs, ...) are candidates too. Default `false`: notes only (`.md`, `.canvas`, `.base`).",
+        ),
+        "limit?": type("1<=number.integer<=100").describe(
+          "Maximum number of results (1-100, default 20).",
+        ),
+      },
+    }).describe(
+      "Finds files by name like Obsidian's quick switcher: fuzzy match on file name, frontmatter `aliases` and full path, best first. Each hit has `path`, `basename`, `matchedOn`, `alias`, `score`, matched ranges and an `obsidian://` URI. Use it to resolve a half-remembered title to a path before `get_vault_file`; use `search_vault_simple` for content.",
     ),
-    "folder?": type("string>0").describe(
-      "Vault-relative folder. Only files under it (recursively) are candidates.",
-    ),
-    "includeAttachments?": type("boolean").describe(
-      "When `true`, attachments (images, PDFs, ...) are candidates too. Default `false`: notes only (`.md`, `.canvas`, `.base`).",
-    ),
-    "limit?": type("1<=number.integer<=100").describe(
-      "Maximum number of results (1-100, default 20).",
-    ),
-  },
-}).describe(
-  "Finds files by name like Obsidian's quick switcher: fuzzy match on file name, frontmatter `aliases` and full path, best first. Each hit has `path`, `basename`, `matchedOn`, `alias`, `score`, matched ranges and an `obsidian://` URI. Use it to resolve a half-remembered title to a path before `get_vault_file`; use `search_vault_simple` for content.",
 );
 
 export type SearchFilesByNameContext = {

@@ -12,7 +12,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_vault_files tool", () => {
   test("schema declares the tool name", () => {
-    expect(getVaultFilesSchema.get("name")?.toString()).toContain(
+    expect(getVaultFilesSchema.schema().get("name")?.toString()).toContain(
       "get_vault_files",
     );
   });

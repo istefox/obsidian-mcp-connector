@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import { requestUrl } from "obsidian";
 import TurndownService from "turndown";
@@ -103,26 +104,28 @@ function validateFetchUrl(raw: string): string | null {
  * Fetches a URL and returns the body as Markdown (default, via Turndown)
  * or raw HTML, with pagination support for long pages.
  */
-export const fetchSchema = type({
-  name: '"fetch"',
-  arguments: {
-    // ArkType `string.url` uses the `isParsableUrl` predicate, which is not
-    // convertible to JSON Schema and would crash `tools/list`. URL validity
-    // + scheme/host SSRF guard is enforced at runtime in the handler
-    // (`validateFetchUrl`).
-    url: type("string").describe("URL to fetch."),
-    "format?": type('"markdown"|"html"').describe(
-      "Response format. Default markdown (HTML→MD via Turndown).",
-    ),
-    "maxLength?": type("number.integer>=1").describe(
-      "Maximum characters to return. Default 5000.",
-    ),
-    "startIndex?": type("number.integer>=0").describe(
-      "Starting character offset. Default 0.",
-    ),
-  },
-}).describe(
-  "Fetches a URL and returns the body as Markdown (default) or raw HTML, with pagination support for long pages.",
+export const fetchSchema = lazyToolSchema("fetch", () =>
+  type({
+    name: '"fetch"',
+    arguments: {
+      // ArkType `string.url` uses the `isParsableUrl` predicate, which is not
+      // convertible to JSON Schema and would crash `tools/list`. URL validity
+      // + scheme/host SSRF guard is enforced at runtime in the handler
+      // (`validateFetchUrl`).
+      url: type("string").describe("URL to fetch."),
+      "format?": type('"markdown"|"html"').describe(
+        "Response format. Default markdown (HTML→MD via Turndown).",
+      ),
+      "maxLength?": type("number.integer>=1").describe(
+        "Maximum characters to return. Default 5000.",
+      ),
+      "startIndex?": type("number.integer>=0").describe(
+        "Starting character offset. Default 0.",
+      ),
+    },
+  }).describe(
+    "Fetches a URL and returns the body as Markdown (default) or raw HTML, with pagination support for long pages.",
+  ),
 );
 
 /**

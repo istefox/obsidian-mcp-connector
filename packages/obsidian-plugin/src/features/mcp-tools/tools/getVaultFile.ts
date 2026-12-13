@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App, type TFile } from "obsidian";
 import type McpToolsPlugin from "$/main";
 import { SettingsStore } from "$/shared/settingsStore";
@@ -76,19 +77,21 @@ export const TEXT_EXTENSIONS = new Set([
   "canvas",
 ]);
 
-export const getVaultFileSchema = type({
-  name: '"get_vault_file"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the file."),
-    "format?": type('"text"|"json"').describe(
-      'Force output format. "text" returns raw content; "json" returns content + frontmatter + tags as a structured object. Default: auto-detect by extension.',
-    ),
-    "heading?": type("string>0").describe(
-      "A heading in the file. When present, the returned obsidian:// URI navigates directly to it. Use get_note_outline to discover a file's headings.",
-    ),
-  },
-}).describe(
-  "Reads a file from the vault. Text files return a text block; image and audio up to 10 MiB return native MCP image/audio blocks; video, PDF, Office files, archives and oversized media return a JSON metadata hint. Text past the size ceiling is truncated with a hint to use `get_vault_file_partial` for a range.",
+export const getVaultFileSchema = lazyToolSchema("get_vault_file", () =>
+  type({
+    name: '"get_vault_file"',
+    arguments: {
+      path: type("string>0").describe("Vault-relative path to the file."),
+      "format?": type('"text"|"json"').describe(
+        'Force output format. "text" returns raw content; "json" returns content + frontmatter + tags as a structured object. Default: auto-detect by extension.',
+      ),
+      "heading?": type("string>0").describe(
+        "A heading in the file. When present, the returned obsidian:// URI navigates directly to it. Use get_note_outline to discover a file's headings.",
+      ),
+    },
+  }).describe(
+    "Reads a file from the vault. Text files return a text block; image and audio up to 10 MiB return native MCP image/audio blocks; video, PDF, Office files, archives and oversized media return a JSON metadata hint. Text past the size ceiling is truncated with a hint to use `get_vault_file_partial` for a range.",
+  ),
 );
 
 export type GetVaultFileContext = {

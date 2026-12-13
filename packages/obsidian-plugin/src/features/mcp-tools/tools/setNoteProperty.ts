@@ -1,24 +1,27 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson } from "../services/responseBuilders";
 import { coerceJsonEncodedArray, isInvalidKey } from "../services/propertyKeys";
 
-export const setNotePropertySchema = type({
-  name: '"set_note_property"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the note."),
-    key: type("string>0").describe(
-      "Top-level frontmatter (YAML) key to set. Must not contain `:`, a newline, or a leading `#`.",
-    ),
-    value: type(
-      "string | number | boolean | string[] | number[] | null",
-    ).describe(
-      "String, number, boolean, or homogeneous list of strings/numbers (dates as ISO 8601 strings). `null` removes the key. No mixed-type lists.",
-    ),
-  },
-}).describe(
-  'Sets one frontmatter key on a note atomically. Creates the frontmatter block if missing; `value: null` deletes the key. To replace the whole block use `patch_vault_file` with `targetType: "frontmatter"`.',
+export const setNotePropertySchema = lazyToolSchema("set_note_property", () =>
+  type({
+    name: '"set_note_property"',
+    arguments: {
+      path: type("string>0").describe("Vault-relative path to the note."),
+      key: type("string>0").describe(
+        "Top-level frontmatter (YAML) key to set. Must not contain `:`, a newline, or a leading `#`.",
+      ),
+      value: type(
+        "string | number | boolean | string[] | number[] | null",
+      ).describe(
+        "String, number, boolean, or homogeneous list of strings/numbers (dates as ISO 8601 strings). `null` removes the key. No mixed-type lists.",
+      ),
+    },
+  }).describe(
+    'Sets one frontmatter key on a note atomically. Creates the frontmatter block if missing; `value: null` deletes the key. To replace the whole block use `patch_vault_file` with `targetType: "frontmatter"`.',
+  ),
 );
 
 export type SetNotePropertyContext = {
