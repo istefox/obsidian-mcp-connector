@@ -5,8 +5,12 @@
   import { applySettings } from "../index";
   import {
     DEFAULT_SEMANTIC_SETTINGS,
+    MIN_SECTION_TOKENS_CEILING,
+    MIN_SECTION_TOKENS_FLOOR,
+    resolveMinSectionTokens,
     type SemanticSearchSettings,
   } from "../types";
+  import { parseMinSectionInput } from "./minSectionInput";
   import ModelDownloadProgress from "./ModelDownloadProgress.svelte";
 
   export let plugin: McpToolsPlugin;
@@ -24,6 +28,10 @@
   let pendingBuilding = false;
   let pendingError: string | null = null;
   let pollTimer: number | null = null;
+  // Draft of the minimum-section-length field; committed on change.
+  let minSectionDraft: number | null = resolveMinSectionTokens(null);
+  // The active index was built with another threshold than the setting.
+  let chunkingStale = false;
   const POLL_MS = 1000;
 
   const PROVIDER_META: Record<
@@ -46,6 +54,7 @@
     const state = plugin.semanticSearchState;
     if (state) {
       settings = { ...state.settings };
+      minSectionDraft = resolveMinSectionTokens(settings);
       pendingProvider = state.pendingProvider ?? null;
       autoSuggestProvider = state.autoSuggestProvider ?? null;
     }
@@ -81,6 +90,14 @@
       storeSize =
         (state?.store?.size?.() ?? 0) || probed["native-minilm-l6-v2"] || 0;
     }
+    void state?.isChunkingStale?.().then(
+      (stale) => {
+        chunkingStale = stale;
+      },
+      () => {
+        chunkingStale = false;
+      },
+    );
     const previousPending = pendingProvider;
     const wasBuilding = pendingBuilding;
     pendingProvider = state?.pendingProvider ?? null;
@@ -139,6 +156,18 @@
 
   async function onFullSpeedChange(value: boolean) {
     await persist({ ...settings, fullSpeedWhileRebuilding: value });
+  }
+
+  async function onMinSectionChange(raw: unknown) {
+    const value = parseMinSectionInput(raw);
+    if (value === null) {
+      // Empty or not a number: put the saved value back.
+      minSectionDraft = resolveMinSectionTokens(settings);
+      return;
+    }
+    minSectionDraft = value;
+    if (value === resolveMinSectionTokens(settings)) return;
+    await persist({ ...settings, minSectionTokens: value });
   }
 
   async function onRebuildNow() {
@@ -384,6 +413,31 @@
         returns the next time the window is hidden after it ends</span
       >
     </label>
+
+    <label class="checkbox">
+      <input
+        type="number"
+        min={MIN_SECTION_TOKENS_FLOOR}
+        max={MIN_SECTION_TOKENS_CEILING}
+        step="1"
+        bind:value={minSectionDraft}
+        on:change={(e) =>
+          onMinSectionChange((e.currentTarget as HTMLInputElement).value)}
+        disabled={saving}
+      />
+      Minimum section length (words)
+      <span class="hint"
+        >sections shorter than this are not indexed ({MIN_SECTION_TOKENS_FLOOR}
+        to {MIN_SECTION_TOKENS_CEILING}, default 20); a change applies after
+        "Rebuild index from scratch"</span
+      >
+    </label>
+    {#if chunkingStale}
+      <div class="banner warn" role="status">
+        The index was built with a different minimum section length. Rebuild
+        the index to apply the new value.
+      </div>
+    {/if}
   {/if}
 
   <ModelDownloadProgress {plugin} />

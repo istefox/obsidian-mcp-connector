@@ -37,6 +37,7 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
   constructor(
     private adapter: VaultAdapter,
     private baseDir: string,
+    private minSectionTokens?: () => number,
   ) {}
 
   storeFor(providerKey: string, vectorDim: number): EmbeddingStore {
@@ -48,6 +49,7 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
       indexPath: `${this.baseDir}/${providerKey}/embeddings.index.json`,
       vectorDim,
       vectorRevision: vectorRevisionFor(providerKey),
+      minSectionTokens: this.minSectionTokens,
     });
     this.stores.set(providerKey, store);
     return store;
@@ -78,8 +80,10 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
 export function createEmbeddingStoreRegistry(
   adapter: VaultAdapter,
   baseDir: string,
+  /** Threshold a store with no records is built with (the setting). */
+  minSectionTokens?: () => number,
 ): EmbeddingStoreRegistry {
-  return new EmbeddingStoreRegistryImpl(adapter, baseDir);
+  return new EmbeddingStoreRegistryImpl(adapter, baseDir, minSectionTokens);
 }
 
 /**

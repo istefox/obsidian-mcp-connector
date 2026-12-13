@@ -6,6 +6,7 @@ import {
 import { SettingsStore } from "$/shared/settingsStore";
 import {
   DEFAULT_SEMANTIC_SETTINGS,
+  normalizeMinSectionTokens,
   semanticSearchSettingsSchema,
   type SemanticSearchSettings,
 } from "./types";
@@ -203,6 +204,16 @@ export type SemanticSearchState = {
    */
   releaseBackgroundThrottle?: (() => void) | null;
   /**
+   * Whether the index of the ACTIVE provider was built with a different
+   * `minSectionTokens` than the setting now says. Such an index is still
+   * consistent (new edits keep using the threshold it was built with);
+   * only a rebuild moves it to the setting, and that rebuild starts from
+   * an empty store, so two thresholds never share an index. Always false
+   * for Smart Connections, which keeps its own index. Wired by production
+   * setup; absent in tests and early lifecycle.
+   */
+  isChunkingStale?: (() => Promise<boolean>) | null;
+  /**
    * Drop every embedding whose file now sits under a hidden folder, in
    * every provider store, and return how many paths were removed.
    *
@@ -363,8 +374,20 @@ const DOWNLOADABLE_PROVIDER_KEYS: Partial<Record<string, string>> = {
 export async function applySettings(
   plugin: McpToolsPlugin,
   state: SemanticSearchState,
-  next: SemanticSearchSettings,
+  requested: SemanticSearchSettings,
 ): Promise<void> {
+  // A threshold the caller supplied is normalised here, so what lands in
+  // data.json is always one the chunker can use. Left untouched when the
+  // key is absent: the saved shape then stays exactly what it was.
+  const next: SemanticSearchSettings =
+    requested.minSectionTokens === undefined
+      ? requested
+      : {
+          ...requested,
+          minSectionTokens: normalizeMinSectionTokens(
+            requested.minSectionTokens,
+          ),
+        };
   await new SettingsStore(plugin, state.settingsMutex).updateSlice(
     "semanticSearch",
     () => next,

@@ -823,6 +823,11 @@ async function processOnePath(
   // record a newer mtime for older content if the file changes in
   // between, and a too-old mtime only costs one redundant re-process.
   const mtime = knownMtime ?? deps.vault.getFileMtime?.(path);
+  // The store's chunking epoch, read before anything is chunked: if the
+  // store is reset while this file is in flight, nothing built here lands.
+  const epoch = deps.store.chunkEpoch?.();
+  const reset = (): boolean =>
+    epoch !== undefined && deps.store.chunkEpoch?.() !== epoch;
   let content: string;
   try {
     content = await deps.vault.read(path);
@@ -840,12 +845,14 @@ async function processOnePath(
       return;
     }
     // Genuine deletion: the path is gone from the vault.
+    if (reset()) return;
     await deps.store.delete(path);
     return;
   }
 
   const chunks = await deps.chunker(content);
   if (chunks.length === 0) {
+    if (reset()) return;
     await deps.store.delete(path);
     return;
   }
@@ -907,11 +914,16 @@ async function processOnePath(
   // would otherwise mark the store dirty and trigger a full-store
   // rewrite at the next flush. The mtime is still recorded (sidecar
   // dirty only) so the next session-start rebuild can skip the file.
+  if (reset()) return;
   if (sameRecordSet(records, deps.store.recordsFor(path))) {
     if (mtime !== undefined) deps.store.setMtime(path, mtime);
     return;
   }
 
+  if (epoch !== undefined && deps.store.replaceFile) {
+    deps.store.replaceFile(path, records, epoch, mtime);
+    return;
+  }
   await deps.store.delete(path);
   await deps.store.upsert(records);
   if (mtime !== undefined) deps.store.setMtime(path, mtime);

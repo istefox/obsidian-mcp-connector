@@ -27,6 +27,12 @@ export type ChunkOpts = {
   maxTokens?: number;
   overlapTokens?: number;
   minTokens?: number;
+  /**
+   * Shortest body section kept, at both drop sites (a whole H1/H2 section
+   * and an H3 sub-section). Falls back to `minTokens`. Frontmatter always
+   * uses `minTokens`: this setting never reaches it.
+   */
+  minSectionTokens?: number;
 };
 
 export type Chunk = {
@@ -416,6 +422,7 @@ export async function chunk(
   const maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;
   const overlapTokens = opts.overlapTokens ?? DEFAULT_OVERLAP_TOKENS;
   const minTokens = opts.minTokens ?? DEFAULT_MIN_TOKENS;
+  const minSectionTokens = opts.minSectionTokens ?? minTokens;
 
   const { frontmatter, body, bodyOffset } = extractFrontmatter(content);
 
@@ -441,7 +448,7 @@ export async function chunk(
       section,
       maxTokens,
       overlapTokens,
-      minTokens,
+      minSectionTokens,
       bodyChunks,
     );
   }
@@ -471,7 +478,14 @@ const MIN_CHUNK_MAX_TOKENS = 64;
  * accounts for the task-prompt prefix prepended at embed time, so the
  * rendered prompted text stays within the model's hard cap.
  */
-export function makeChunkerForProvider(provider: EmbeddingProvider): ChunkerFn {
+export function makeChunkerForProvider(
+  provider: EmbeddingProvider,
+  /**
+   * Read at every call, so it must return the threshold the index this
+   * chunker feeds was built with, not a setting that may have moved on.
+   */
+  minSectionTokens: () => number = () => DEFAULT_MIN_TOKENS,
+): ChunkerFn {
   let logged = false;
   return async (content: string): Promise<Chunk[]> => {
     const maxInputTokens = await provider.getMaxInputTokens();
@@ -487,6 +501,6 @@ export function makeChunkerForProvider(provider: EmbeddingProvider): ChunkerFn {
         chunkMaxTokens: maxTokens,
       });
     }
-    return chunk(content, { maxTokens });
+    return chunk(content, { maxTokens, minSectionTokens: minSectionTokens() });
   };
 }

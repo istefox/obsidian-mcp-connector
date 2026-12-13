@@ -42,7 +42,8 @@ import {
 } from "./embeddingGemmaProvider";
 import { createMultilingualE5Provider } from "./multilingualE5Provider";
 import { detectNonAsciiRatio } from "./langDetect";
-import type { VaultAdapter } from "./store";
+import type { EmbeddingStore, VaultAdapter } from "./store";
+import { DEFAULT_MIN_SECTION_TOKENS, resolveMinSectionTokens } from "../types";
 import { FORMAT_VERSION, SEGMENT_COUNT } from "./store";
 import {
   createLiveIndexer,
@@ -185,7 +186,25 @@ export async function wireSemanticSearch(
   // data sits in RAM for providers that may never be queried this
   // session. Stores init lazily on first indexer/search use.
   const embeddingsBaseDir = `${pluginDir}/embeddings`;
-  const registry = createEmbeddingStoreRegistry(ssAdapter, embeddingsBaseDir);
+  // The threshold a store with no records is built with. Read live once the
+  // state exists (the setting can move during a session); until then the
+  // value on disk. A store that already holds records keeps the threshold
+  // they were built with, so this never changes an existing index.
+  const initialMinSection = resolveMinSectionTokens(
+    (await new SettingsStore(plugin).readSlice("semanticSearch")) as {
+      minSectionTokens?: unknown;
+    } | null,
+  );
+  let settingsForMinSection: { minSectionTokens?: unknown } | null = null;
+  const desiredMinSection = (): number =>
+    settingsForMinSection
+      ? resolveMinSectionTokens(settingsForMinSection)
+      : initialMinSection;
+  const registry = createEmbeddingStoreRegistry(
+    ssAdapter,
+    embeddingsBaseDir,
+    desiredMinSection,
+  );
   const { staleKeys: staleProviderKeys, probedCounts } =
     await probeAndWipeStaleStores(registry, ssAdapter, embeddingsBaseDir);
 
@@ -269,6 +288,13 @@ export async function wireSemanticSearch(
 
   if (semanticResult.success) {
     const state = semanticResult.state;
+    // Live read of the setting for stores that are still empty.
+    const liveSettings = {
+      get minSectionTokens() {
+        return state.settings.minSectionTokens;
+      },
+    };
+    settingsForMinSection = liveSettings;
     // All three, not only MiniLM's: the Gemma and e5 downloads are the
     // large ones, and showed no progress at all.
     state.downloaders = [
@@ -297,7 +323,28 @@ export async function wireSemanticSearch(
     // The chunker tracks the provider's effective max-input-tokens
     // (backend-resolved via getMaxInputTokens()), with a small safety
     // margin for the task-prompt prefix prepended at embed time.
-    const nativeChunker = makeChunkerForProvider(nativeEp);
+    // Each chunker uses the threshold ITS store was built with, not the raw
+    // setting: after a change the index stays consistent until a rebuild
+    // moves it (see `realignStore`).
+    const nativeChunker = makeChunkerForProvider(
+      nativeEp,
+      () => nativeStore.minSectionTokens?.() ?? DEFAULT_MIN_SECTION_TOKENS,
+    );
+    // Start of a rebuild: bring the store to the setting by emptying it
+    // first, so records built under two thresholds never share an index.
+    // An empty store always moves to the setting (nothing to lose); one with
+    // records only when a rebuild asks for it (`force`).
+    const realignStore = async (
+      store: EmbeddingStore,
+      force = true,
+    ): Promise<void> => {
+      await store.init();
+      const want = desiredMinSection();
+      if (!force && store.size() > 0) return;
+      if ((store.minSectionTokens?.() ?? want) !== want) {
+        await store.resetMinSectionTokens?.(want);
+      }
+    };
     // Opt-in "full speed while rebuilding": read live, so the toggle
     // applies to the next rebuild without a plugin reload.
     const throttleGuard = createBackgroundThrottleGuard({
@@ -320,7 +367,14 @@ export async function wireSemanticSearch(
             isExcluded: ssIsExcluded,
           });
     state.releaseBackgroundThrottle = () => throttleGuard.releaseAll();
-    const indexer = withFullSpeedRebuild(rawIndexer, throttleGuard);
+    // Realign sits inside the full-speed bracket: the guard is acquired
+    // synchronously when a rebuild is requested, and the reset runs under it.
+    const indexer = withFullSpeedRebuild(
+      withMinSectionRealign(rawIndexer, (force) =>
+        realignStore(nativeStore, force),
+      ),
+      throttleGuard,
+    );
     state.indexer = indexer;
 
     let indexerStarted = false;
@@ -421,7 +475,10 @@ export async function wireSemanticSearch(
       return withFullSpeedRebuild(
         createLiveIndexer({
           vault: ssVault,
-          chunker: makeChunkerForProvider(ep),
+          chunker: makeChunkerForProvider(
+            ep,
+            () => dlcStore.minSectionTokens?.() ?? DEFAULT_MIN_SECTION_TOKENS,
+          ),
           embedder: ep,
           store: dlcStore,
           isExcluded: ssIsExcluded,
@@ -441,6 +498,7 @@ export async function wireSemanticSearch(
     // stores. Only this step is tracked, not the rebuild itself, which
     // settles once stop() has cut it short.
     const _completingRebuilds = new Set<Promise<void>>();
+    const _preflights = new Set<Promise<unknown>>();
     const _rebuildErrors = new Map<string, string>();
     state.isRebuildingFor = (providerKey: string) =>
       _rebuildingProviders.has(providerKey);
@@ -468,7 +526,24 @@ export async function wireSemanticSearch(
         state.dlcIndexers?.set(providerKey, dlcIndexer);
       }
 
-      const work = existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      // Tracked on its own: teardown drains it before closing the stores,
+      // and the closed check below keeps a late preflight from starting an
+      // indexer (subscriptions, timers) that teardown has already stopped.
+      const preflight = realignStore(
+        registry.storeFor(providerKey, ep.dimensions),
+      );
+      _preflights.add(preflight);
+      const work = (async () => {
+        // Before any of the rebuild's work, so a rebuild that fails half
+        // way still leaves records of one threshold only.
+        try {
+          await preflight;
+        } finally {
+          _preflights.delete(preflight);
+        }
+        if (closed) return;
+        return existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      })();
 
       work
         .then(() => {
@@ -571,6 +646,26 @@ export async function wireSemanticSearch(
     // Deliberately NOT subscribed to a settings event: the UI awaits
     // this, so a failed purge surfaces where the user just clicked
     // rather than in a log nobody reads.
+    state.isChunkingStale = async () => {
+      const key = settingToRegistryKey[state.settings.provider];
+      if (!key) return false;
+      const store = registry.storeFor(key, PROVIDER_DIMS[key]);
+      const probed = await store.probe();
+      // A store the session has already loaded answers from memory; a lazy
+      // one from its sidecar. Neither is stale while it holds no records.
+      const built = probed
+        ? (probed.minSectionTokens ?? DEFAULT_MIN_SECTION_TOKENS)
+        : null;
+      const want = desiredMinSection();
+      if (store.size() > 0) {
+        return (store.minSectionTokens?.() ?? want) !== want;
+      }
+      if (probed && probed.recordCount > 0 && built !== null) {
+        return built !== want;
+      }
+      return false;
+    };
+
     state.purgeExcludedFolders = async () => {
       // Refresh first. The UI has just written the list, and this is
       // also what brings the vault-wide policy — the one the indexer
@@ -581,6 +676,9 @@ export async function wireSemanticSearch(
 
     state.teardown = async () => {
       closed = true;
+      // A rebuild still in its realign step would reset a store teardown is
+      // about to close: wait it out (it starts nothing once closed is set).
+      await Promise.allSettled([..._preflights]);
       // Restore first: the stops below wait for pending rebuilds, and
       // Obsidian does not wait for onunload. A late release finds no
       // holder left and does not restore a second time.
@@ -647,6 +745,64 @@ export async function wireSemanticSearch(
     });
   }
   return undefined;
+}
+
+/**
+ * Run `realign` before every forced rebuild (the manual "Rebuild index"
+ * button). The session-start pass is not forced and is left alone: it must
+ * not turn a stale index into a silent full rebuild.
+ */
+export function withMinSectionRealign(
+  inner: SemanticIndexer,
+  realign: (force: boolean) => Promise<void>,
+): SemanticIndexer {
+  // The realign is a preflight outside the inner indexer's own operations,
+  // so stop() cannot see it. Each start/rebuild captures the generation and
+  // is tracked here: stop() invalidates the generation and drains the
+  // preflights, and a call whose generation moved never reaches the inner
+  // indexer (it would reinstall subscriptions and timers on a stopped one).
+  let generation = 0;
+  const preflights = new Set<Promise<unknown>>();
+  const preflight = async (run: () => Promise<void>): Promise<boolean> => {
+    const mine = generation;
+    const p = run();
+    preflights.add(p);
+    try {
+      await p;
+    } finally {
+      preflights.delete(p);
+    }
+    return mine === generation;
+  };
+  return {
+    async start(opts) {
+      // A first build over an empty store takes the current setting; a
+      // store that already has records is left on its own threshold.
+      if (opts?.initialRebuild !== false) {
+        if (!(await preflight(() => realign(false)))) return;
+      }
+      return inner.start(opts);
+    },
+    async stop() {
+      generation++;
+      await Promise.allSettled([...preflights]);
+      return inner.stop();
+    },
+    async rebuildAll(opts) {
+      if (opts?.force !== false) {
+        // Let events already scheduled finish under the old threshold, then
+        // empty the store; the forced pass that follows re-reads every file.
+        const current = await preflight(async () => {
+          await inner.flush();
+          await realign(true);
+        });
+        if (!current) return;
+      }
+      return inner.rebuildAll(opts);
+    },
+    flush: () => inner.flush(),
+    pending: () => inner.pending(),
+  };
 }
 
 /** Vector dimensions per provider key. */

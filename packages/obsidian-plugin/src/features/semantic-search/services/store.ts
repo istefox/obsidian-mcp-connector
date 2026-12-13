@@ -97,6 +97,33 @@ export interface EmbeddingStore {
    * so reporting them as ready would be a lie.
    */
   probe(): Promise<StoreProbe | null>;
+  /**
+   * The shortest-section threshold the records in this store were built
+   * with. For a store with no records, or one that has not been loaded
+   * yet, the threshold a new record set would be built with.
+   */
+  minSectionTokens?(): number;
+  /** Changes whenever the records are replaced wholesale (reset, wipe). */
+  chunkEpoch?(): number;
+  /**
+   * Atomically swap one file's records, but only if `epoch` is still the
+   * store's current one. False means the store was reset since the chunks
+   * were built and nothing was written.
+   */
+  replaceFile?(
+    filePath: string,
+    records: EmbeddingRecord[],
+    epoch: number,
+    mtime?: number,
+  ): boolean;
+  /**
+   * Drop every record and mtime, record `minSectionTokens` as the
+   * threshold the next records are built with, and persist that at once.
+   * A rebuild calls it first, so the store never holds records built under
+   * two thresholds. A crash inside it leaves the dirty sentinel up, which
+   * discards the store on the next init.
+   */
+  resetMinSectionTokens?(minSectionTokens: number): Promise<void>;
   scan(): AsyncIterable<EmbeddingRecord>;
   flush(): Promise<void>;
   close(): Promise<void>;
@@ -118,6 +145,13 @@ export type EmbeddingStoreOpts = {
    * existed reads as.
    */
   vectorRevision?: number;
+  /**
+   * Threshold a store with no records is built with. A store that already
+   * holds records keeps the one they were built with, whatever this says.
+   * Default 20, which is also what an index written before the setting
+   * existed reads as.
+   */
+  minSectionTokens?: number | (() => number);
 };
 
 export type StoreProbe = {
@@ -125,6 +159,8 @@ export type StoreProbe = {
   /** 0 when the store predates the field. */
   revision: number;
   recordCount: number;
+  /** Absent when it is 20, which is also what a store predating the field reads as. */
+  minSectionTokens?: number;
 };
 
 // v4: chunk size now derived from provider.getMaxInputTokens() (WebGPU lets
@@ -173,11 +209,25 @@ type IndexRecord = {
 type IndexFile = {
   version: number;
   revision?: number;
+  /** Only written when it differs from 20, so default indexes stay byte-identical. */
+  minSection?: number;
   records: IndexRecord[];
 };
 
 const revisionOf = (parsed: { revision?: unknown }): number =>
   typeof parsed.revision === "number" ? parsed.revision : 0;
+
+const DEFAULT_MIN_SECTION_TOKENS = 20;
+const minSectionOf = (parsed: { minSection?: unknown }): number =>
+  typeof parsed.minSection === "number" &&
+  Number.isInteger(parsed.minSection) &&
+  parsed.minSection >= 1
+    ? parsed.minSection
+    : DEFAULT_MIN_SECTION_TOKENS;
+const minSectionProbeField = (n: number): { minSectionTokens?: number } =>
+  n === DEFAULT_MIN_SECTION_TOKENS ? {} : { minSectionTokens: n };
+const minSectionField = (n: number): { minSection?: number } =>
+  n === DEFAULT_MIN_SECTION_TOKENS ? {} : { minSection: n };
 
 class EmbeddingStoreImpl implements EmbeddingStore {
   private records = new Map<string, EmbeddingRecord>();
@@ -204,10 +254,14 @@ class EmbeddingStoreImpl implements EmbeddingStore {
   private readonly metaPath: string;
 
   private readonly vectorRevision: number;
+  private minSection: number;
+  /** Bumped whenever the records are replaced wholesale (reset, wipe, adopt). */
+  private epoch = 0;
 
   constructor(private opts: EmbeddingStoreOpts) {
     this.vectorDim = opts.vectorDim ?? DEFAULT_VECTOR_DIM;
     this.vectorRevision = opts.vectorRevision ?? 0;
+    this.minSection = this.desiredMinSection();
     this.sentinelPath = `${opts.indexPath}.writing`;
     const dir = opts.indexPath.split("/").slice(0, -1).join("/");
     this.mtimesPath = dir ? `${dir}/mtimes.json` : "mtimes.json";
@@ -239,7 +293,12 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       if (await this.opts.adapter.exists(this.metaPath)) {
         const parsed = JSON.parse(
           await this.opts.adapter.read(this.metaPath),
-        ) as { version?: unknown; revision?: unknown; recordCount?: unknown };
+        ) as {
+          version?: unknown;
+          revision?: unknown;
+          recordCount?: unknown;
+          minSection?: unknown;
+        };
         if (
           typeof parsed.version === "number" &&
           typeof parsed.recordCount === "number"
@@ -248,6 +307,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
             version: parsed.version,
             revision: revisionOf(parsed),
             recordCount: parsed.recordCount,
+            ...minSectionProbeField(minSectionOf(parsed)),
           };
         }
       }
@@ -265,12 +325,14 @@ class EmbeddingStoreImpl implements EmbeddingStore {
           version: parsed.version,
           revision: revisionOf(parsed),
           recordCount: parsed.records?.length ?? 0,
+          ...minSectionProbeField(minSectionOf(parsed)),
         };
       }
       // Segmented store with a missing/corrupt meta sidecar: sum the
       // segment indexes so a healthy store is not misreported as absent.
       let version: number | null = null;
       let revision = 0;
+      let minSectionTokens = DEFAULT_MIN_SECTION_TOKENS;
       let recordCount = 0;
       for (let seg = 0; seg < SEGMENT_COUNT; seg++) {
         const indexPath = this.segIndexPath(seg);
@@ -279,11 +341,21 @@ class EmbeddingStoreImpl implements EmbeddingStore {
           await this.opts.adapter.read(indexPath),
         ) as IndexFile;
         if (typeof parsed.version !== "number") return null;
-        if (version === null) revision = revisionOf(parsed);
+        if (version === null) {
+          revision = revisionOf(parsed);
+          minSectionTokens = minSectionOf(parsed);
+        }
         version ??= parsed.version;
         recordCount += parsed.records?.length ?? 0;
       }
-      return version === null ? null : { version, revision, recordCount };
+      return version === null
+        ? null
+        : {
+            version,
+            revision,
+            recordCount,
+            ...minSectionProbeField(minSectionTokens),
+          };
     } catch {
       return null;
     }
@@ -306,6 +378,8 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       // records are gone would make the rebuild skip everything.
       this.fileMtimes.clear();
       this.mtimeDirty = true;
+      this.minSection = this.desiredMinSection();
+      this.epoch++;
       return;
     }
 
@@ -362,6 +436,8 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       // same clean re-index the single-pair layout performed.
       this.records.clear();
       this.fileIndex.clear();
+      this.minSection = this.desiredMinSection();
+      this.epoch++;
       this.markAllSegmentsDirty();
     }
     this.initialized = true;
@@ -408,6 +484,12 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       return "version-mismatch";
     }
 
+    // The records on disk say which threshold they were built with; an
+    // empty pair says nothing, so it leaves the store's own value alone.
+    if (parsed.records.length > 0) {
+      this.minSection = minSectionOf(parsed);
+      this.epoch++;
+    }
     if (parsed.records.length === 0) return "ok";
     if (!(await this.opts.adapter.exists(binPath))) {
       return parsed.records.length > 0 ? "ok-partial" : "ok";
@@ -516,6 +598,29 @@ class EmbeddingStoreImpl implements EmbeddingStore {
 
   async upsert(records: EmbeddingRecord[]): Promise<void> {
     if (!this.initialized) await this.init();
+    this.upsertNow(records);
+  }
+
+  chunkEpoch(): number {
+    return this.epoch;
+  }
+
+  replaceFile(
+    filePath: string,
+    records: EmbeddingRecord[],
+    epoch: number,
+    mtime?: number,
+  ): boolean {
+    // Synchronous from the check to the last write: nothing can reset the
+    // store in between, so results built before a reset never land after it.
+    if (!this.initialized || epoch !== this.epoch) return false;
+    this.deleteNow(filePath);
+    this.upsertNow(records);
+    if (mtime !== undefined) this.setMtime(filePath, mtime);
+    return true;
+  }
+
+  private upsertNow(records: EmbeddingRecord[]): void {
     for (const r of records) {
       if (r.vector.length !== this.vectorDim) {
         throw new Error(
@@ -547,6 +652,10 @@ class EmbeddingStoreImpl implements EmbeddingStore {
 
   async delete(filePath: string): Promise<void> {
     if (!this.initialized) await this.init();
+    this.deleteNow(filePath);
+  }
+
+  private deleteNow(filePath: string): void {
     if (this.fileMtimes.delete(filePath)) this.mtimeDirty = true;
     const chunkIds = this.fileIndex.get(filePath);
     if (!chunkIds || chunkIds.size === 0) return;
@@ -600,7 +709,45 @@ class EmbeddingStoreImpl implements EmbeddingStore {
     }
   }
 
-  async flush(): Promise<void> {
+  /** What a store with no records starts with: the setting, when given. */
+  private desiredMinSection(): number {
+    const want = this.opts.minSectionTokens;
+    if (typeof want === "function") return want();
+    return want ?? DEFAULT_MIN_SECTION_TOKENS;
+  }
+
+  /**
+   * The threshold the records here were built with. It never follows the
+   * setting by itself: only a reset (or a wipe) moves it, and each of those
+   * bumps {@link chunkEpoch}, so a chunker that reads it and an upsert that
+   * writes it see one value for the whole operation.
+   */
+  minSectionTokens(): number {
+    return this.minSection;
+  }
+
+  async resetMinSectionTokens(minSectionTokens: number): Promise<void> {
+    await this.init();
+    this.records.clear();
+    this.fileIndex.clear();
+    this.fileMtimes.clear();
+    this.mtimeDirty = true;
+    this.minSection = minSectionTokens;
+    this.epoch++;
+    this.markAllSegmentsDirty();
+    await this.flush();
+  }
+
+  /** Flushes run one at a time: a reset's empty write must not interleave with an older flush. */
+  private flushTail: Promise<unknown> = Promise.resolve();
+
+  flush(): Promise<void> {
+    const run = this.flushTail.then(() => this.flushNow());
+    this.flushTail = run.catch(() => undefined);
+    return run;
+  }
+
+  private async flushNow(): Promise<void> {
     if (this.dirtySegments.size === 0) {
       // mtime-only change (the common autosave case): one small JSON
       // write, no sentinel needed — the sidecar is advisory and the
@@ -609,92 +756,116 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       return;
     }
 
-    // Ensure the parent directory exists before writing — on a fresh
-    // install the per-providerKey subdirectory may not exist yet.
-    const dir = this.opts.binPath.split("/").slice(0, -1).join("/");
-    if (dir) await this.opts.adapter.mkdir(dir);
-
-    // Group records by dirty segment in one pass. Dirty segments with
-    // no remaining records still get (empty) pairs written, so a
-    // deleted file's records vanish from disk.
+    // One snapshot, taken synchronously: this flush's own dirty batch (the
+    // shared set is detached now, so a reset or write landing during the
+    // I/O below marks segments for the NEXT flush instead of being wiped by
+    // this one), and the records, threshold, count and mtimes that go with
+    // it. Nothing below reads live state again.
+    const batch = new Set(this.dirtySegments);
+    this.dirtySegments.clear();
+    const minSection = this.minSectionTokens();
+    const recordCount = this.records.size;
+    const mtimesBatch = this.mtimeDirty
+      ? JSON.stringify(Object.fromEntries(this.fileMtimes))
+      : null;
+    this.mtimeDirty = false;
     const bySegment = new Map<number, EmbeddingRecord[]>();
-    for (const seg of this.dirtySegments) bySegment.set(seg, []);
+    for (const seg of batch) bySegment.set(seg, []);
     for (const r of this.records.values()) {
-      const seg = segmentOfPath(r.filePath);
-      bySegment.get(seg)?.push(r);
+      bySegment.get(segmentOfPath(r.filePath))?.push(r);
     }
 
-    // Raise the sentinel before touching any file: if the process dies
-    // mid-flush the sentinel stays, signalling the next init() that the
-    // touched segments are inconsistent.
-    await this.opts.adapter.write(this.sentinelPath, "1");
+    try {
+      // Ensure the parent directory exists before writing — on a fresh
+      // install the per-providerKey subdirectory may not exist yet.
+      const dir = this.opts.binPath.split("/").slice(0, -1).join("/");
+      if (dir) await this.opts.adapter.mkdir(dir);
 
-    for (const [seg, recordList] of bySegment) {
-      let totalFloats = 0;
-      for (const r of recordList) totalFloats += r.vector.length;
+      // Raise the sentinel before touching any file: if the process dies
+      // mid-flush the sentinel stays, signalling the next init() that the
+      // touched segments are inconsistent.
+      await this.opts.adapter.write(this.sentinelPath, "1");
 
-      // `new Float32Array(n)` owns a fresh ArrayBuffer of exactly n*4
-      // bytes (byteOffset 0) — write it directly, no copy needed.
-      const bin = new Float32Array(totalFloats);
-      const indexRecs: IndexRecord[] = [];
-      let floatOffset = 0;
-      for (const r of recordList) {
-        const byteOffset = floatOffset * 4;
-        const byteLength = r.vector.length * 4;
-        bin.set(r.vector, floatOffset);
-        floatOffset += r.vector.length;
-        indexRecs.push({
-          chunkId: r.chunkId,
-          filePath: r.filePath,
-          offset: r.offset,
-          heading: r.heading,
-          contentHash: r.contentHash,
-          byteOffset,
-          byteLength,
-        });
+      for (const [seg, recordList] of bySegment) {
+        let totalFloats = 0;
+        for (const r of recordList) totalFloats += r.vector.length;
+
+        // `new Float32Array(n)` owns a fresh ArrayBuffer of exactly n*4
+        // bytes (byteOffset 0) — write it directly, no copy needed.
+        const bin = new Float32Array(totalFloats);
+        const indexRecs: IndexRecord[] = [];
+        let floatOffset = 0;
+        for (const r of recordList) {
+          const byteOffset = floatOffset * 4;
+          const byteLength = r.vector.length * 4;
+          bin.set(r.vector, floatOffset);
+          floatOffset += r.vector.length;
+          indexRecs.push({
+            chunkId: r.chunkId,
+            filePath: r.filePath,
+            offset: r.offset,
+            heading: r.heading,
+            contentHash: r.contentHash,
+            byteOffset,
+            byteLength,
+          });
+        }
+
+        await this.opts.adapter.writeBinary(this.segBinPath(seg), bin.buffer);
+        const indexFile: IndexFile = {
+          version: FORMAT_VERSION,
+          revision: this.vectorRevision,
+          ...minSectionField(minSection),
+          records: indexRecs,
+        };
+        await this.opts.adapter.write(
+          this.segIndexPath(seg),
+          JSON.stringify(indexFile),
+        );
       }
 
-      await this.opts.adapter.writeBinary(this.segBinPath(seg), bin.buffer);
-      const indexFile: IndexFile = {
-        version: FORMAT_VERSION,
-        revision: this.vectorRevision,
-        records: indexRecs,
-      };
+      // After the pairs, inside the sentinel window: a crash here leaves
+      // the sentinel up, so init() discards records AND mtimes together.
+      if (mtimesBatch !== null) await this.writeMtimes(mtimesBatch);
+
+      // Meta sidecar last, still inside the window: it doubles as the
+      // commit marker probe() trusts, so it must never describe segments
+      // that didn't finish writing.
       await this.opts.adapter.write(
-        this.segIndexPath(seg),
-        JSON.stringify(indexFile),
+        this.metaPath,
+        JSON.stringify({
+          version: FORMAT_VERSION,
+          revision: this.vectorRevision,
+          ...minSectionField(minSection),
+          recordCount,
+        }),
       );
+
+      // All writes succeeded — the segments are consistent, clear the sentinel.
+      await this.removeSentinel();
+    } catch (error) {
+      // Hand the batch back so the next flush retries it.
+      for (const seg of batch) this.dirtySegments.add(seg);
+      if (mtimesBatch !== null) this.mtimeDirty = true;
+      throw error;
     }
-
-    // After the pairs, inside the sentinel window: a crash here leaves
-    // the sentinel up, so init() discards records AND mtimes together.
-    if (this.mtimeDirty) await this.flushMtimes();
-
-    // Meta sidecar last, still inside the window: it doubles as the
-    // commit marker probe() trusts, so it must never describe segments
-    // that didn't finish writing.
-    await this.opts.adapter.write(
-      this.metaPath,
-      JSON.stringify({
-        version: FORMAT_VERSION,
-        revision: this.vectorRevision,
-        recordCount: this.records.size,
-      }),
-    );
-
-    // All writes succeeded — the segments are consistent, clear the sentinel.
-    await this.removeSentinel();
-    this.dirtySegments.clear();
   }
 
   private async flushMtimes(): Promise<void> {
+    const body = JSON.stringify(Object.fromEntries(this.fileMtimes));
+    this.mtimeDirty = false;
+    try {
+      await this.writeMtimes(body);
+    } catch (error) {
+      this.mtimeDirty = true;
+      throw error;
+    }
+  }
+
+  private async writeMtimes(body: string): Promise<void> {
     const dir = this.mtimesPath.split("/").slice(0, -1).join("/");
     if (dir) await this.opts.adapter.mkdir(dir);
-    await this.opts.adapter.write(
-      this.mtimesPath,
-      JSON.stringify(Object.fromEntries(this.fileMtimes)),
-    );
-    this.mtimeDirty = false;
+    await this.opts.adapter.write(this.mtimesPath, body);
   }
 
   /** Remove the sentinel, tolerating it already being gone. */

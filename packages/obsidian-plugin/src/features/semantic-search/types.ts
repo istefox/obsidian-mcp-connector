@@ -74,6 +74,11 @@ export interface EmbeddingProvider {
  * `fullSpeedWhileRebuilding` (opt-in) switches off Chromium background
  * throttling while an index rebuild runs, so a hidden or covered window
  * is not moved to the efficiency cores. Restored when the rebuild ends.
+ *
+ * `minSectionTokens` (optional) is the shortest section, in whitespace
+ * tokens, the chunker keeps. Absent reads as 20, which is also the value
+ * every index written before the setting existed was built with. Read it
+ * only through `resolveMinSectionTokens`.
  */
 export const semanticSearchSettingsSchema = type({
   provider:
@@ -81,6 +86,10 @@ export const semanticSearchSettingsSchema = type({
   indexingMode: '"live"|"low-power"',
   unloadModelWhenIdle: "boolean",
   "fullSpeedWhileRebuilding?": "boolean",
+  // `unknown`, not `number`: this slice is validated as a whole and a
+  // failure resets every key (the provider included). A stray value here
+  // must be normalised at read time instead (`resolveMinSectionTokens`).
+  "minSectionTokens?": "unknown",
 });
 
 export type SemanticSearchSettings = typeof semanticSearchSettingsSchema.infer;
@@ -94,6 +103,32 @@ export const DEFAULT_SEMANTIC_SETTINGS: SemanticSearchSettings = {
   // Off: a rebuild keeps Chromium's default background throttling.
   fullSpeedWhileRebuilding: false,
 };
+
+export const DEFAULT_MIN_SECTION_TOKENS = 20;
+export const MIN_SECTION_TOKENS_FLOOR = 1;
+export const MIN_SECTION_TOKENS_CEILING = 200;
+
+/**
+ * Normalise a persisted or user-supplied `minSectionTokens`. Anything that
+ * is not a finite integer (absent, text, NaN, a decimal) is the default;
+ * an integer outside the range is clamped to it.
+ */
+export function normalizeMinSectionTokens(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    return DEFAULT_MIN_SECTION_TOKENS;
+  }
+  return Math.min(
+    MIN_SECTION_TOKENS_CEILING,
+    Math.max(MIN_SECTION_TOKENS_FLOOR, value),
+  );
+}
+
+/** The effective threshold of a settings object. */
+export function resolveMinSectionTokens(
+  settings: { minSectionTokens?: unknown } | null | undefined,
+): number {
+  return normalizeMinSectionTokens(settings?.minSectionTokens);
+}
 
 /**
  * Settings augmentation. Lives here (not in the root plugin types.ts)
