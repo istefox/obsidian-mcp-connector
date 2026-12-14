@@ -5,6 +5,7 @@ import {
   probeAndWipeStaleStores,
   rebuildPendingPath,
   staleStoresNotice,
+  unreadableNotesNotice,
   purgeExcludedFromStores,
   wireSemanticSearch,
 } from "./productionWiring";
@@ -32,6 +33,7 @@ import {
 } from "$/test-setup";
 import { captureLogLines } from "$/shared/log/logCapture";
 import { VECTOR_PROBE_KEY } from "./vectorProbeHook";
+import { searchVaultSmartHandler } from "$/features/mcp-tools/tools/searchVaultSmart";
 
 /** In-memory adapter tracking text + binary files and remove() calls. */
 function memAdapter() {
@@ -78,6 +80,8 @@ function seedStore(
   version: number,
   recordCount: number,
   revision = vectorRevisionFor(key),
+  // "absent": a store written before the completion marker existed.
+  complete: boolean | "absent" = true,
 ) {
   const dir = `${BASE}/${key}`;
   mem.files.set(
@@ -90,7 +94,11 @@ function seedStore(
   );
   mem.files.set(
     `${dir}/embeddings.meta.json`,
-    JSON.stringify({ version, revision, recordCount }),
+    JSON.stringify(
+      complete === "absent"
+        ? { version, revision, recordCount }
+        : { version, revision, recordCount, complete },
+    ),
   );
   mem.bins.set(`${dir}/embeddings.bin`, new ArrayBuffer(8));
   mem.files.set(`${dir}/mtimes.json`, "{}");
@@ -127,6 +135,33 @@ describe("probeAndWipeStaleStores", () => {
     expect(
       await mem.adapter.exists(`${BASE}/native-minilm-l6-v2/embeddings.bin`),
     ).toBe(true);
+  });
+
+  test("a current store whose build did not finish is left unready and reported incomplete (#694)", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "embedding-gemma-300m", FORMAT_VERSION, 7, undefined, false);
+    // Written before the marker existed: unverified, same treatment.
+    seedStore(
+      mem,
+      "multilingual-e5-base",
+      FORMAT_VERSION,
+      5,
+      undefined,
+      "absent",
+    );
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, incompleteKeys, probedCounts } =
+      await probeAndWipeStaleStores(registry, mem.adapter, BASE);
+    expect(staleKeys).toEqual([]);
+    expect(incompleteKeys.sort()).toEqual([
+      "embedding-gemma-300m",
+      "multilingual-e5-base",
+    ]);
+    expect(registry.isReady("embedding-gemma-300m")).toBe(false);
+    expect(registry.isReady("multilingual-e5-base")).toBe(false);
+    // Kept, not wiped: the resume embeds only what is missing.
+    expect(probedCounts["embedding-gemma-300m"]).toBe(7);
+    expect(mem.removed()).toEqual([]);
   });
 
   test("stale store: reported stale AND all its files wiped (legacy pair + segments)", async () => {
@@ -322,6 +357,19 @@ describe("staleStoresNotice", () => {
       ),
     ).toBe(
       "MCP Tools: Semantic search index format upgraded (1 provider migrated). Rebuilding automatically.",
+    );
+  });
+});
+
+describe("unreadableNotesNotice", () => {
+  test("names up to three notes and counts the rest", () => {
+    expect(unreadableNotesNotice(["a.md"])).toBe(
+      "MCP Tools: semantic search could not read 1 note (a.md). Search works without it; it is retried at the next indexing pass.",
+    );
+    expect(
+      unreadableNotesNotice(["a.md", "b.md", "c.md", "d.md", "e.md"]),
+    ).toBe(
+      "MCP Tools: semantic search could not read 5 notes (a.md, b.md, c.md and 2 more). Search works without them; they are retried at the next indexing pass.",
     );
   });
 });
@@ -1070,6 +1118,216 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
     }
   }
 
+  test("once the resumed build finishes, the session after it loads the index ready (#694)", async () => {
+    const h = host();
+    addNotes("A", "B");
+    await interruptRebuild(h);
+
+    const model = standInModel();
+    try {
+      const resumed = (await wireSemanticSearch(h.plugin))!;
+      await until(() => resumed.registry!.isReady(DLC_KEY));
+      expect(resumed.registry!.isReady(DLC_KEY)).toBe(true);
+      await resumed.teardown();
+
+      const next = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(next.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(next.isRebuildingFor?.(DLC_KEY)).toBe(false);
+      } finally {
+        await next.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("resuming a current checkpoint needs no rebuild record, so a failing record write does not block it (#680, #694)", async () => {
+    const h = host();
+    addNotes("A", "B", "C");
+    await interruptRebuild(h);
+    // The checkpoint is at the current revision: the resume upserts into
+    // it and replaces nothing, and its incomplete marker keeps it unready
+    // across any further crash. No rebuild.pending is involved.
+    const write = h.mem.adapter.write;
+    let markerWrites = 0;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, DLC_KEY)) {
+        markerWrites++;
+        throw new Error("rebuild.pending is not expected here");
+      }
+      await write(path, data);
+    };
+    const model = standInModel();
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        await until(() => state.registry!.isReady(DLC_KEY));
+        expect(state.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(markerWrites).toBe(0);
+        expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(false);
+        expect(state.dlcRebuildErrors?.get(DLC_KEY)).toBeUndefined();
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
+  test("a resume that cannot run (model not available) leaves the partial index unready and says why (#694)", async () => {
+    const h = host();
+    addNotes("A", "B", "C");
+    await interruptRebuild(h);
+
+    const model = standInModel();
+    const proto = Object.getPrototypeOf(
+      createEmbeddingGemmaProvider(async () => {
+        throw new Error("model not available in tests");
+      }),
+    ) as { isAvailable: () => Promise<boolean> };
+    const available = spyOn(proto, "isAvailable");
+    available.mockResolvedValue(false);
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        await until(() => !state.isRebuildingFor?.(DLC_KEY));
+        expect(state.isRebuildingFor?.(DLC_KEY)).toBe(false);
+        expect(state.registry!.isReady(DLC_KEY)).toBe(false);
+        expect(state.dlcRebuildErrors?.get(DLC_KEY)).toContain("not available");
+        expect(
+          (await state.registry!.storeFor(DLC_KEY, 768).probe())?.complete,
+        ).toBe(false);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      available.mockRestore();
+      model.restore();
+    }
+  });
+
+  test("a build interrupted mid-flush is rebuilt by the next start, not left unbuilt (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A", "B");
+    const model = standInModel();
+    try {
+      const first = (await wireSemanticSearch(h.plugin))!;
+      first.startRebuildFor!(DLC_KEY);
+      await until(() => first.registry!.isReady(DLC_KEY));
+      await first.teardown();
+      // The process died between two writes of a flush: the sentinel
+      // stays up and the store is not trusted any more.
+      h.mem.files.set(`${BASE}/${DLC_KEY}/embeddings.index.json.writing`, "1");
+
+      h.holdLayout();
+      const next = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(next.registry!.isReady(DLC_KEY)).toBe(false);
+        expect(next.isRebuildingFor?.(DLC_KEY)).toBe(true);
+        h.ready();
+        await until(() => next.registry!.isReady(DLC_KEY));
+        expect(next.registry!.isReady(DLC_KEY)).toBe(true);
+        const store = next.registry!.storeFor(DLC_KEY, 768);
+        expect(store.hasRecords("A.md")).toBe(true);
+        expect(store.hasRecords("B.md")).toBe(true);
+      } finally {
+        await next.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a finished build of a vault with no notes stays ready across a restart (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    const model = standInModel();
+    try {
+      const first = (await wireSemanticSearch(h.plugin))!;
+      first.startRebuildFor!(DLC_KEY);
+      await until(() => first.registry!.isReady(DLC_KEY));
+      await first.teardown();
+
+      h.holdLayout();
+      const next = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(next.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(next.isRebuildingFor?.(DLC_KEY)).toBe(false);
+      } finally {
+        await next.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a discarded index whose rebuild does not finish keeps its rebuild owed (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A");
+    seedStore(h.mem, DLC_KEY, FORMAT_VERSION - 1, 4);
+    const model = standInModel();
+    const proto = Object.getPrototypeOf(
+      createEmbeddingGemmaProvider(async () => {
+        throw new Error("model not available in tests");
+      }),
+    ) as { isAvailable: () => Promise<boolean> };
+    const available = spyOn(proto, "isAvailable");
+    available.mockResolvedValue(false);
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        await until(() => Boolean(state.dlcRebuildErrors?.get(DLC_KEY)));
+        expect(state.registry!.isReady(DLC_KEY)).toBe(false);
+        expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      available.mockRestore();
+      model.restore();
+    }
+  });
+
+  test("a note that cannot be read does not keep the index unready; it is recorded for the next pass (#694)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A", "B");
+    const vault = h.plugin.app.vault as unknown as {
+      cachedRead: (f: TFile) => Promise<string>;
+      read: (f: TFile) => Promise<string>;
+    };
+    const cachedRead = vault.cachedRead.bind(vault);
+    const read = vault.read.bind(vault);
+    vault.cachedRead = async (f) => {
+      if (f.path === "B.md") throw new Error("EBUSY B.md");
+      return cachedRead(f);
+    };
+    vault.read = async (f) => {
+      if (f.path === "B.md") throw new Error("EBUSY B.md");
+      return read(f);
+    };
+    const model = standInModel();
+    try {
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        state.startRebuildFor!(DLC_KEY);
+        await until(() => state.registry!.isReady(DLC_KEY));
+        expect(state.registry!.isReady(DLC_KEY)).toBe(true);
+        expect(state.dlcRebuildErrors?.get(DLC_KEY)).toBeUndefined();
+        const store = state.registry!.storeFor(DLC_KEY, 768);
+        expect(store.hasRecords("A.md")).toBe(true);
+        expect(store.unreadablePaths()).toEqual(["B.md"]);
+        expect((await store.probe())?.complete).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      vault.cachedRead = cachedRead;
+      vault.read = read;
+      model.restore();
+    }
+  });
+
   test("a DLC rebuild cut short by teardown is not marked ready or swapped in", async () => {
     const h = host();
     addNotes("A", "B", "C");
@@ -1524,16 +1782,29 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
     await interruptRebuild(h);
 
     // The store the interrupted session left is current and non-empty,
-    // so the next session treats it as ready and subscribes to it.
+    // but its build never ran to the end: the next session must not
+    // serve it as finished (#694). It resumes the build instead, and
+    // reports it as building until then.
     const model = standInModel();
     h.holdLayout();
     const state = await wireSemanticSearch(h.plugin);
     try {
-      expect(state?.registry?.isReady(DLC_KEY)).toBe(true);
-      const watch = watchIndexer(state!.dlcIndexers!.get(DLC_KEY)!);
+      expect(state?.registry?.isReady(DLC_KEY)).toBe(false);
+      expect(state?.isRebuildingFor?.(DLC_KEY)).toBe(true);
+      // What a client gets in that window: a status, not partial results.
+      const answer = await searchVaultSmartHandler({
+        arguments: { query: "x" },
+        app: h.plugin.app,
+        plugin: mockPlugin({ semanticSearchState: state } as never),
+      });
+      expect(answer.isError).toBe(true);
+      expect(JSON.parse(answer.content[0]?.text ?? "{}").errorCode).toBe(
+        "index_building",
+      );
       h.ready();
-      await turn();
-      await watch.latest();
+      await until(() => state!.registry!.isReady(DLC_KEY));
+      expect(state?.registry?.isReady(DLC_KEY)).toBe(true);
+      expect(state?.isRebuildingFor?.(DLC_KEY)).toBe(false);
 
       const store = state!.registry!.storeFor(DLC_KEY, 768);
       expect(store.hasRecords("A.md")).toBe(true);

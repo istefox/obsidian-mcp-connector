@@ -97,6 +97,25 @@ export interface EmbeddingStore {
    * so reporting them as ready would be a lie.
    */
   probe(): Promise<StoreProbe | null>;
+  /**
+   * A full build of this store has started: until
+   * {@link markBuildComplete}, every flush records the store as
+   * incomplete, so a restart in the middle of the build does not
+   * serve the partial index as finished (#694).
+   */
+  markBuildIncomplete(): void;
+  /** A full pass over the vault ran to the end. Persisted on the next flush. */
+  markBuildComplete(): void;
+  /** The marker as it stands in memory: true only after markBuildComplete(). */
+  isBuildComplete(): boolean;
+  /**
+   * Notes the last full pass could not read although they are still in
+   * the vault. The index is certified without them; the next pass
+   * retries them. Persisted in the meta sidecar on the next flush.
+   */
+  setUnreadablePaths(paths: readonly string[]): void;
+  /** As set by the last full pass, or read from disk by init(). */
+  unreadablePaths(): readonly string[];
   scan(): AsyncIterable<EmbeddingRecord>;
   flush(): Promise<void>;
   close(): Promise<void>;
@@ -134,7 +153,26 @@ export type StoreProbe = {
   /** 0 when the store predates the field. */
   revision: number;
   recordCount: number;
+  /**
+   * False when the last full build did not run to the end, or when the
+   * store predates the marker and so cannot vouch for it (#694).
+   */
+  complete: boolean;
 };
+
+/**
+ * What a store written before the completion marker existed counts as.
+ * Unverified: such a store may be one an interrupted build left partial,
+ * which is the case #694 is about. The resume pass skips every file
+ * whose stored mtime still matches, so certifying a store that was in
+ * fact complete costs one model load and a quick pass, not a rebuild.
+ */
+const MARKERLESS_STORE_IS_COMPLETE = false;
+
+const completeOf = (parsed: { complete?: unknown }): boolean =>
+  typeof parsed.complete === "boolean"
+    ? parsed.complete
+    : MARKERLESS_STORE_IS_COMPLETE;
 
 // v4: chunk size now derived from provider.getMaxInputTokens() (WebGPU lets
 // EmbeddingGemma use its full 2K context). Stored hashes from v3 differ from
@@ -213,6 +251,16 @@ class EmbeddingStoreImpl implements EmbeddingStore {
   private readonly metaPath: string;
 
   private readonly vectorRevision: number;
+  /**
+   * The completion marker this store persists in its meta sidecar.
+   * null until either init() reads it from disk or a build sets it;
+   * an explicit set made before init() wins over the disk value.
+   */
+  private buildComplete: boolean | null = null;
+  /** See {@link EmbeddingStore.unreadablePaths}; null until known. */
+  private unreadable: string[] | null = null;
+  /** The marker changed since the meta sidecar was last written. */
+  private metaDirty = false;
 
   constructor(private opts: EmbeddingStoreOpts) {
     this.vectorDim = opts.vectorDim ?? DEFAULT_VECTOR_DIM;
@@ -248,7 +296,12 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       if (await this.opts.adapter.exists(this.metaPath)) {
         const parsed = JSON.parse(
           await this.opts.adapter.read(this.metaPath),
-        ) as { version?: unknown; revision?: unknown; recordCount?: unknown };
+        ) as {
+          version?: unknown;
+          revision?: unknown;
+          recordCount?: unknown;
+          complete?: unknown;
+        };
         if (
           typeof parsed.version === "number" &&
           typeof parsed.recordCount === "number"
@@ -257,6 +310,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
             version: parsed.version,
             revision: revisionOf(parsed),
             recordCount: parsed.recordCount,
+            complete: completeOf(parsed),
           };
         }
       }
@@ -274,6 +328,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
           version: parsed.version,
           revision: revisionOf(parsed),
           recordCount: parsed.records?.length ?? 0,
+          complete: MARKERLESS_STORE_IS_COMPLETE,
         };
       }
       // Segmented store with a missing/corrupt meta sidecar: sum the
@@ -292,7 +347,14 @@ class EmbeddingStoreImpl implements EmbeddingStore {
         version ??= parsed.version;
         recordCount += parsed.records?.length ?? 0;
       }
-      return version === null ? null : { version, revision, recordCount };
+      return version === null
+        ? null
+        : {
+            version,
+            revision,
+            recordCount,
+            complete: MARKERLESS_STORE_IS_COMPLETE,
+          };
     } catch {
       return null;
     }
@@ -308,13 +370,18 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       // re-derivable (the indexer re-embeds from the vault), so
       // discard and rebuild instead of trusting garbage.
       logger.warn("embedding store was mid-write, discarding and rebuilding");
-      await this.removeSentinel();
+      // The sentinel stays until the first flush has rewritten every
+      // pair and the meta (#694): until then the old meta may still
+      // certify a build these damaged segments no longer hold, and a
+      // second crash must find the store unfinished, not complete.
       this.initialized = true;
       this.markAllSegmentsDirty(); // next flush rewrites clean pairs
       // Discard mtimes too: a sidecar claiming "current" while the
       // records are gone would make the rebuild skip everything.
       this.fileMtimes.clear();
       this.mtimeDirty = true;
+      this.buildComplete ??= false;
+      this.metaDirty = true;
       return;
     }
 
@@ -331,6 +398,8 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       );
       if (outcome === "version-mismatch") await this.allowVersionDiscard();
       this.initialized = true;
+      // A pre-sidecar store carries no marker either.
+      this.buildComplete ??= MARKERLESS_STORE_IS_COMPLETE;
       if (outcome === "version-mismatch" || outcome === "unreadable") {
         this.markAllSegmentsDirty();
       } else {
@@ -374,9 +443,94 @@ class EmbeddingStoreImpl implements EmbeddingStore {
       this.records.clear();
       this.fileIndex.clear();
       this.markAllSegmentsDirty();
+      this.buildComplete ??= false;
     }
+    const persisted = await this.readPersistedMeta();
+    this.buildComplete ??= persisted.complete;
+    this.unreadable ??= persisted.unreadable;
     this.initialized = true;
     await this.loadMtimes();
+  }
+
+  /**
+   * The marker and the notes to retry, from the meta sidecar; a store
+   * without a marker is unverified.
+   */
+  private async readPersistedMeta(): Promise<{
+    complete: boolean;
+    unreadable: string[];
+  }> {
+    const none = { complete: MARKERLESS_STORE_IS_COMPLETE, unreadable: [] };
+    try {
+      if (!(await this.opts.adapter.exists(this.metaPath))) return none;
+      const parsed = JSON.parse(
+        await this.opts.adapter.read(this.metaPath),
+      ) as {
+        complete?: unknown;
+        unreadable?: unknown;
+      };
+      return {
+        complete: completeOf(parsed),
+        unreadable: Array.isArray(parsed.unreadable)
+          ? parsed.unreadable.filter((p): p is string => typeof p === "string")
+          : [],
+      };
+    } catch {
+      return none;
+    }
+  }
+
+  setUnreadablePaths(paths: readonly string[]): void {
+    const next = [...paths].sort();
+    const current = this.unreadable ?? [];
+    if (
+      next.length === current.length &&
+      next.every((p, i) => p === current[i])
+    ) {
+      return;
+    }
+    this.unreadable = next;
+    this.metaDirty = true;
+  }
+
+  unreadablePaths(): readonly string[] {
+    return this.unreadable ?? [];
+  }
+
+  /** Drop paths from the unreadable list: deleted, excluded or read. */
+  private forgetUnreadable(matches: (filePath: string) => boolean): void {
+    if (!this.unreadable?.some(matches)) return;
+    this.unreadable = this.unreadable.filter((p) => !matches(p));
+    this.metaDirty = true;
+  }
+
+  markBuildIncomplete(): void {
+    if (this.buildComplete === false) return;
+    this.buildComplete = false;
+    this.metaDirty = true;
+  }
+
+  markBuildComplete(): void {
+    if (this.buildComplete === true) return;
+    this.buildComplete = true;
+    this.metaDirty = true;
+  }
+
+  isBuildComplete(): boolean {
+    return this.buildComplete === true;
+  }
+
+  private metaJson(): string {
+    return JSON.stringify({
+      version: FORMAT_VERSION,
+      revision: this.vectorRevision,
+      recordCount: this.records.size,
+      complete: this.buildComplete ?? MARKERLESS_STORE_IS_COMPLETE,
+      // Omitted when empty, so a clean store's sidecar keeps its shape.
+      ...(this.unreadable && this.unreadable.length > 0
+        ? { unreadable: this.unreadable }
+        : {}),
+    });
   }
 
   /**
@@ -576,6 +730,7 @@ class EmbeddingStoreImpl implements EmbeddingStore {
   async delete(filePath: string): Promise<void> {
     if (!this.initialized) await this.init();
     if (this.fileMtimes.delete(filePath)) this.mtimeDirty = true;
+    this.forgetUnreadable((p) => p === filePath);
     const chunkIds = this.fileIndex.get(filePath);
     if (!chunkIds || chunkIds.size === 0) return;
     for (const chunkId of chunkIds) {
@@ -587,6 +742,10 @@ class EmbeddingStoreImpl implements EmbeddingStore {
 
   async purge(isExcluded: (filePath: string) => boolean): Promise<number> {
     if (!this.initialized) await this.init();
+    // An excluded note leaves the unreadable list too: it is no longer
+    // the index's to read, and its name stays out of the meta sidecar.
+    const unreadableBefore = this.unreadable?.length ?? 0;
+    this.forgetUnreadable(isExcluded);
     // Both maps, not just `fileIndex`: a file that chunked to nothing
     // (an empty note) holds an mtime and no records, and leaving that
     // mtime behind would make the next rebuild skip the file for good
@@ -598,7 +757,12 @@ class EmbeddingStoreImpl implements EmbeddingStore {
     for (const filePath of this.fileMtimes.keys()) {
       if (isExcluded(filePath)) doomed.add(filePath);
     }
-    if (doomed.size === 0) return 0;
+    if (doomed.size === 0) {
+      if ((this.unreadable?.length ?? 0) !== unreadableBefore) {
+        await this.flush();
+      }
+      return 0;
+    }
 
     for (const filePath of doomed) {
       await this.delete(filePath);
@@ -628,101 +792,143 @@ class EmbeddingStoreImpl implements EmbeddingStore {
     }
   }
 
-  async flush(): Promise<void> {
-    if (this.dirtySegments.size === 0) {
-      // mtime-only change (the common autosave case): one small JSON
-      // write, no sentinel needed — the sidecar is advisory and the
-      // record pairs are untouched.
-      if (this.mtimeDirty) await this.flushMtimes();
+  /**
+   * The flush in progress, if any. Flushes run one at a time: two that
+   * overlapped (the indexer's debounced checkpoint and the final one)
+   * could write an older segment over a newer one after the newer
+   * meta had certified it (#694).
+   */
+  private flushChain: Promise<void> = Promise.resolve();
+
+  flush(): Promise<void> {
+    const run = this.flushChain.then(() => this.flushOnce());
+    // A failed flush must not wedge every later one.
+    this.flushChain = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * One flush, from a single synchronous snapshot: the segments, the
+   * mtimes, the record count and the completion marker it writes all
+   * describe the same moment. Anything changed while it writes stays
+   * dirty for the next flush; on failure, what it took is dirty again.
+   */
+  private async flushOnce(): Promise<void> {
+    const segments = this.dirtySegments;
+    const mtimesJson = this.mtimeDirty
+      ? JSON.stringify(Object.fromEntries(this.fileMtimes))
+      : null;
+    const metaJson =
+      segments.size > 0 || (this.metaDirty && this.initialized)
+        ? this.metaJson()
+        : null;
+    if (segments.size === 0 && mtimesJson === null && metaJson === null) {
       return;
     }
-
-    // Ensure the parent directory exists before writing — on a fresh
-    // install the per-providerKey subdirectory may not exist yet.
-    const dir = this.opts.binPath.split("/").slice(0, -1).join("/");
-    if (dir) await this.opts.adapter.mkdir(dir);
 
     // Group records by dirty segment in one pass. Dirty segments with
     // no remaining records still get (empty) pairs written, so a
     // deleted file's records vanish from disk.
     const bySegment = new Map<number, EmbeddingRecord[]>();
-    for (const seg of this.dirtySegments) bySegment.set(seg, []);
-    for (const r of this.records.values()) {
-      const seg = segmentOfPath(r.filePath);
-      bySegment.get(seg)?.push(r);
+    for (const seg of segments) bySegment.set(seg, []);
+    if (segments.size > 0) {
+      for (const r of this.records.values()) {
+        bySegment.get(segmentOfPath(r.filePath))?.push(r);
+      }
     }
 
-    // Raise the sentinel before touching any file: if the process dies
-    // mid-flush the sentinel stays, signalling the next init() that the
-    // touched segments are inconsistent.
-    await this.opts.adapter.write(this.sentinelPath, "1");
+    // Taken: later edits land in fresh state and stay dirty.
+    this.dirtySegments = new Set();
+    this.mtimeDirty = false;
+    if (metaJson !== null) this.metaDirty = false;
 
-    for (const [seg, recordList] of bySegment) {
-      let totalFloats = 0;
-      for (const r of recordList) totalFloats += r.vector.length;
-
-      // `new Float32Array(n)` owns a fresh ArrayBuffer of exactly n*4
-      // bytes (byteOffset 0) — write it directly, no copy needed.
-      const bin = new Float32Array(totalFloats);
-      const indexRecs: IndexRecord[] = [];
-      let floatOffset = 0;
-      for (const r of recordList) {
-        const byteOffset = floatOffset * 4;
-        const byteLength = r.vector.length * 4;
-        bin.set(r.vector, floatOffset);
-        floatOffset += r.vector.length;
-        indexRecs.push({
-          chunkId: r.chunkId,
-          filePath: r.filePath,
-          offset: r.offset,
-          heading: r.heading,
-          contentHash: r.contentHash,
-          byteOffset,
-          byteLength,
-        });
+    try {
+      if (segments.size === 0) {
+        // mtime-only change (the common autosave case): one small JSON
+        // write, no sentinel needed — the sidecar is advisory and the
+        // record pairs are untouched.
+        if (mtimesJson !== null) await this.writeMtimes(mtimesJson);
+        // A marker change with no record change (a resume pass that
+        // found every file current) still has to reach disk. The
+        // segments are untouched, so this write needs no sentinel.
+        if (metaJson !== null) {
+          const dir = this.metaPath.split("/").slice(0, -1).join("/");
+          if (dir) await this.opts.adapter.mkdir(dir);
+          await this.opts.adapter.write(this.metaPath, metaJson);
+        }
+        return;
       }
 
-      await this.opts.adapter.writeBinary(this.segBinPath(seg), bin.buffer);
-      const indexFile: IndexFile = {
-        version: FORMAT_VERSION,
-        revision: this.vectorRevision,
-        records: indexRecs,
-      };
-      await this.opts.adapter.write(
-        this.segIndexPath(seg),
-        JSON.stringify(indexFile),
-      );
+      // Ensure the parent directory exists before writing — on a fresh
+      // install the per-providerKey subdirectory may not exist yet.
+      const dir = this.opts.binPath.split("/").slice(0, -1).join("/");
+      if (dir) await this.opts.adapter.mkdir(dir);
+
+      // Raise the sentinel before touching any file: if the process dies
+      // mid-flush the sentinel stays, signalling the next init() that the
+      // touched segments are inconsistent.
+      await this.opts.adapter.write(this.sentinelPath, "1");
+
+      for (const [seg, recordList] of bySegment) {
+        let totalFloats = 0;
+        for (const r of recordList) totalFloats += r.vector.length;
+
+        // `new Float32Array(n)` owns a fresh ArrayBuffer of exactly n*4
+        // bytes (byteOffset 0) — write it directly, no copy needed.
+        const bin = new Float32Array(totalFloats);
+        const indexRecs: IndexRecord[] = [];
+        let floatOffset = 0;
+        for (const r of recordList) {
+          const byteOffset = floatOffset * 4;
+          const byteLength = r.vector.length * 4;
+          bin.set(r.vector, floatOffset);
+          floatOffset += r.vector.length;
+          indexRecs.push({
+            chunkId: r.chunkId,
+            filePath: r.filePath,
+            offset: r.offset,
+            heading: r.heading,
+            contentHash: r.contentHash,
+            byteOffset,
+            byteLength,
+          });
+        }
+
+        await this.opts.adapter.writeBinary(this.segBinPath(seg), bin.buffer);
+        const indexFile: IndexFile = {
+          version: FORMAT_VERSION,
+          revision: this.vectorRevision,
+          records: indexRecs,
+        };
+        await this.opts.adapter.write(
+          this.segIndexPath(seg),
+          JSON.stringify(indexFile),
+        );
+      }
+
+      // After the pairs, inside the sentinel window: a crash here leaves
+      // the sentinel up, so init() discards records AND mtimes together.
+      if (mtimesJson !== null) await this.writeMtimes(mtimesJson);
+
+      // Meta sidecar last, still inside the window: it doubles as the
+      // commit marker probe() trusts, so it must never describe segments
+      // that didn't finish writing.
+      await this.opts.adapter.write(this.metaPath, metaJson!);
+
+      // All writes succeeded — the segments are consistent, clear the sentinel.
+      await this.removeSentinel();
+    } catch (err) {
+      for (const seg of segments) this.dirtySegments.add(seg);
+      if (mtimesJson !== null) this.mtimeDirty = true;
+      if (metaJson !== null) this.metaDirty = true;
+      throw err;
     }
-
-    // After the pairs, inside the sentinel window: a crash here leaves
-    // the sentinel up, so init() discards records AND mtimes together.
-    if (this.mtimeDirty) await this.flushMtimes();
-
-    // Meta sidecar last, still inside the window: it doubles as the
-    // commit marker probe() trusts, so it must never describe segments
-    // that didn't finish writing.
-    await this.opts.adapter.write(
-      this.metaPath,
-      JSON.stringify({
-        version: FORMAT_VERSION,
-        revision: this.vectorRevision,
-        recordCount: this.records.size,
-      }),
-    );
-
-    // All writes succeeded — the segments are consistent, clear the sentinel.
-    await this.removeSentinel();
-    this.dirtySegments.clear();
   }
 
-  private async flushMtimes(): Promise<void> {
+  private async writeMtimes(json: string): Promise<void> {
     const dir = this.mtimesPath.split("/").slice(0, -1).join("/");
     if (dir) await this.opts.adapter.mkdir(dir);
-    await this.opts.adapter.write(
-      this.mtimesPath,
-      JSON.stringify(Object.fromEntries(this.fileMtimes)),
-    );
-    this.mtimeDirty = false;
+    await this.opts.adapter.write(this.mtimesPath, json);
   }
 
   /** Remove the sentinel, tolerating it already being gone. */

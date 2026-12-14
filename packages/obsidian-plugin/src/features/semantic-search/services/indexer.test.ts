@@ -647,6 +647,509 @@ describe("live indexer", () => {
     expect(store.size()).toBe(0);
   });
 
+  test("only a pass that visits the whole vault marks the store's build complete (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "content" });
+    const unavailable = fakeEmbeddingProvider().embedder;
+    unavailable.isAvailable = async () => false;
+    const skipped = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder: unavailable,
+      store,
+      debounceMs: 30,
+    });
+    store.markBuildIncomplete();
+    await skipped.start();
+    await skipped.stop();
+    await store.flush();
+    // A pass that never ran (model not available) vouches for nothing:
+    // the store stays as unverified as it was (here, nothing on disk).
+    expect((await store.probe())?.complete).not.toBe(true);
+
+    const { embedder } = fakeEmbeddingProvider();
+    const full = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await full.start();
+    await full.stop();
+    await store.flush();
+    expect((await store.probe())?.complete).toBe(true);
+  });
+
+  test("a note still in the vault that cannot be read is recorded, not allowed to hold the index unready (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "alpha", "b.md": "bravo" });
+    const read = vault.read;
+    vault.read = async (path) => {
+      if (path === "b.md") throw new Error("EBUSY b.md");
+      return read(path);
+    };
+    const { embedder } = fakeEmbeddingProvider();
+    const adapter = memAdapter();
+    const open = () =>
+      createEmbeddingStore({
+        adapter,
+        binPath: "/p/embeddings.bin",
+        indexPath: "/p/embeddings.index.json",
+        vectorDim: DIM,
+      });
+    const own = open();
+    await own.init();
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store: own,
+      debounceMs: 30,
+    });
+    own.markBuildIncomplete();
+    await indexer.start();
+    await indexer.stop();
+    await own.flush();
+    // Certified without it, and the note to retry is on disk.
+    expect(own.hasRecords("a.md")).toBe(true);
+    expect(own.hasRecords("b.md")).toBe(false);
+    expect((await own.probe())?.complete).toBe(true);
+    const reopened = open();
+    await reopened.init();
+    expect(reopened.unreadablePaths()).toEqual(["b.md"]);
+
+    // The next pass reads it again, embeds it, and clears the record.
+    vault.read = read;
+    const retry = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store: own,
+      debounceMs: 30,
+    });
+    await retry.start();
+    await retry.stop();
+    await own.flush();
+    expect(own.hasRecords("b.md")).toBe(true);
+    expect(own.unreadablePaths()).toEqual([]);
+  });
+
+  test("a full pass that cannot read an indexed note drops its old records instead of serving them (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "alpha", "b.md": "bravo" });
+    const { embedder } = fakeEmbeddingProvider();
+    const first = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await first.start();
+    await first.stop();
+    expect(store.hasRecords("b.md")).toBe(true);
+
+    const read = vault.read;
+    vault.read = async (path) => {
+      if (path === "b.md") throw new Error("EBUSY b.md");
+      return read(path);
+    };
+    const next = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await next.rebuildAll();
+    await next.stop();
+    // The certificate covers what the pass read: b.md is out of search
+    // until a later pass reads it, and it is named as unreadable.
+    expect(store.hasRecords("b.md")).toBe(false);
+    expect(store.hasRecords("a.md")).toBe(true);
+    expect(store.unreadablePaths()).toEqual(["b.md"]);
+    expect(store.isBuildComplete()).toBe(true);
+  });
+
+  test("an overlapping pass that reads a note keeps it from the other pass's end-of-pass drop (#694)", async () => {
+    const { vault } = makeVault({ "b.md": "bravo", "c.md": "charlie" });
+    const { embedder } = fakeEmbeddingProvider();
+    let parked!: () => void;
+    const parkedAt = new Promise<void>((r) => (parked = r));
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    let firstC = true;
+    const embed = embedder.embed;
+    embedder.embed = async (texts, role) => {
+      if (firstC && texts.some((t) => t.startsWith("charlie"))) {
+        firstC = false;
+        parked();
+        await released;
+      }
+      return embed(texts, role);
+    };
+    const read = vault.read;
+    let failOnce = true;
+    vault.read = async (path) => {
+      if (path === "b.md" && failOnce) {
+        failOnce = false;
+        throw new Error("EBUSY b.md");
+      }
+      return read(path);
+    };
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 5,
+    });
+    const first = indexer.start();
+    await parkedAt;
+    // A second pass (the Rebuild button) reads b.md fine.
+    const second = indexer.rebuildAll();
+    const end = Date.now() + 2000;
+    while (!store.hasRecords("b.md") && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(store.hasRecords("b.md")).toBe(true);
+    release();
+    await Promise.all([first, second]);
+    await indexer.stop();
+    expect(store.hasRecords("b.md")).toBe(true);
+    expect(store.unreadablePaths()).toEqual([]);
+  });
+
+  for (const landing of ["before", "after"] as const) {
+    test(`a live edit landing ${landing} the end-of-pass drop reaches it keeps its fresh records (#694)`, async () => {
+      // Locked notes ahead of b.md give the drop enough turns for the
+      // live edit to land in the middle of it.
+      const locked = Array.from(
+        { length: 25 },
+        (_, i) => `a${String(i).padStart(2, "0")}.md`,
+      );
+      const { vault, files, emit } = makeVault({
+        ...Object.fromEntries(locked.map((p) => [p, `alpha ${p}`])),
+        "b.md": "bravo",
+        "c.md": "charlie",
+      });
+      const { embedder } = fakeEmbeddingProvider();
+      const gate = () => {
+        let open!: () => void;
+        const opened = new Promise<void>((r) => (open = r));
+        return { open, opened };
+      };
+      const cParked = gate();
+      const cRelease = gate();
+      const bParked = gate();
+      const bRelease = gate();
+      const embed = embedder.embed;
+      embedder.embed = async (texts, role) => {
+        if (texts.some((t) => t.startsWith("charlie"))) {
+          cParked.open();
+          await cRelease.opened;
+        }
+        if (texts.some((t) => t.startsWith("bravo two"))) {
+          bParked.open();
+          await bRelease.opened;
+        }
+        return embed(texts, role);
+      };
+      const read = vault.read;
+      let failB = true;
+      vault.read = async (path) => {
+        if (path.startsWith("a")) throw new Error(`EBUSY ${path}`);
+        if (path === "b.md" && failB) {
+          failB = false;
+          throw new Error("EBUSY b.md");
+        }
+        return read(path);
+      };
+      // The drop runs the locked notes first, then b.md. Let the live edit
+      // of b.md finish at the drop of a00.md (before b.md's turn) or once
+      // the drop is over (after it). A read that succeeded takes b.md out
+      // of the set at once, so the drop never reaches a delete of b.md.
+      const del = store.delete.bind(store);
+      store.delete = async (path) => {
+        if (landing === "before" && path === "a00.md") bRelease.open();
+        await del(path);
+      };
+      const setUnread = store.setUnreadablePaths.bind(store);
+      store.setUnreadablePaths = (paths) => {
+        if (landing === "after") bRelease.open();
+        setUnread(paths);
+      };
+      const indexer = createLiveIndexer({
+        vault,
+        chunker: fakeChunker,
+        embedder,
+        store,
+        debounceMs: 5,
+      });
+      try {
+        const pass = indexer.start();
+        await cParked.opened;
+        // The pass gave up on b.md; a live edit now reads it fine and is
+        // still embedding when the pass ends.
+        files.set("b.md", "bravo two");
+        emit("modify", "b.md");
+        await bParked.opened;
+        cRelease.open();
+        await pass;
+        const end = Date.now() + 2000;
+        while (!store.hasRecords("b.md") && Date.now() < end) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await indexer.flush();
+        expect(store.hasRecords("b.md")).toBe(true);
+        expect(store.hasRecords("a00.md")).toBe(false);
+        expect(store.unreadablePaths()).toContain("a00.md");
+        if (landing === "before") {
+          expect(store.unreadablePaths()).toEqual(locked);
+        }
+      } finally {
+        cRelease.open();
+        bRelease.open();
+        store.delete = del;
+        store.setUnreadablePaths = setUnread;
+        await indexer.stop();
+      }
+    });
+  }
+
+  test("a live edit settling anywhere in the end-of-pass drop keeps its fresh records, at every position of its note (#694)", async () => {
+    // The reviewer's orderings: b.md sits after `position` locked notes,
+    // and its live edit is released at the drop's first delete, so it
+    // settles somewhere between that delete and b.md's own turn.
+    const failures: number[] = [];
+    for (let position = 1; position <= 14; position++) {
+      const store = await makeStore();
+      const locks = Array.from({ length: 18 }, (_, i) => `lock${i}.md`);
+      const order = [
+        ...locks.slice(0, position),
+        "b.md",
+        ...locks.slice(position),
+        "c.md",
+      ];
+      const { vault, files, emit } = makeVault(
+        Object.fromEntries(
+          order.map((p) => [p, p === "b.md" ? "bravo" : `text ${p}`]),
+        ),
+      );
+      const { embedder } = fakeEmbeddingProvider();
+      const gate = () => {
+        let open!: () => void;
+        const opened = new Promise<void>((r) => (open = r));
+        return { open, opened };
+      };
+      const cParked = gate();
+      const cRelease = gate();
+      const bParked = gate();
+      const bRelease = gate();
+      const embed = embedder.embed;
+      embedder.embed = async (texts, role) => {
+        if (texts.some((t) => t.startsWith("text c.md changed"))) {
+          cParked.open();
+          await cRelease.opened;
+        }
+        if (texts.some((t) => t.startsWith("bravo two"))) {
+          bParked.open();
+          await bRelease.opened;
+        }
+        return embed(texts, role);
+      };
+      const indexer = createLiveIndexer({
+        vault,
+        chunker: fakeChunker,
+        embedder,
+        store,
+        debounceMs: 1,
+      });
+      await indexer.start();
+      const read = vault.read;
+      let failB = true;
+      vault.read = async (path) => {
+        if (path.startsWith("lock")) throw new Error(`EBUSY ${path}`);
+        if (path === "b.md" && failB) {
+          failB = false;
+          throw new Error("EBUSY b.md");
+        }
+        return read(path);
+      };
+      const del = store.delete.bind(store);
+      store.delete = async (path) => {
+        if (path === "lock0.md") bRelease.open();
+        await del(path);
+      };
+      try {
+        files.set("c.md", "text c.md changed");
+        const pass = indexer.rebuildAll();
+        await cParked.opened;
+        files.set("b.md", "bravo two");
+        emit("modify", "b.md");
+        await bParked.opened;
+        cRelease.open();
+        await pass;
+        await indexer.flush();
+        const fresh = [...store.recordsFor("b.md")].some((r) =>
+          r.contentHash.includes("bravo two"),
+        );
+        if (!fresh) failures.push(position);
+      } finally {
+        cRelease.open();
+        bRelease.open();
+        store.delete = del;
+        await indexer.stop();
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  test("a live edit that reads a note the pass could not but then fails to embed it leaves the note unread (#694)", async () => {
+    const { vault, files, emit } = makeVault({
+      "b.md": "bravo",
+      "c.md": "charlie",
+    });
+    const { embedder } = fakeEmbeddingProvider();
+    let cParked!: () => void;
+    const cAt = new Promise<void>((r) => (cParked = r));
+    let cRelease!: () => void;
+    const cReleased = new Promise<void>((r) => (cRelease = r));
+    let bFailed!: () => void;
+    const bFailedAt = new Promise<void>((r) => (bFailed = r));
+    const embed = embedder.embed;
+    embedder.embed = async (texts, role) => {
+      if (texts.some((t) => t.startsWith("charlie two"))) {
+        cParked();
+        await cReleased;
+      }
+      if (texts.some((t) => t.startsWith("bravo two"))) {
+        bFailed();
+        throw new Error("embed failed");
+      }
+      return embed(texts, role);
+    };
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 1,
+    });
+    await indexer.start();
+    expect(store.hasRecords("b.md")).toBe(true);
+    const read = vault.read;
+    let failB = true;
+    vault.read = async (path) => {
+      if (path === "b.md" && failB) {
+        failB = false;
+        throw new Error("EBUSY b.md");
+      }
+      return read(path);
+    };
+    try {
+      files.set("c.md", "charlie two");
+      const pass = indexer.rebuildAll();
+      await cAt;
+      // The pass gave up on b.md. A live edit reads it fine, then
+      // cannot embed it: nothing fresh was written, so the note is no
+      // more indexed than when the pass failed to read it.
+      files.set("b.md", "bravo two");
+      emit("modify", "b.md");
+      await bFailedAt;
+      await new Promise((r) => setTimeout(r, 5));
+      cRelease();
+      await pass;
+      expect(store.hasRecords("b.md")).toBe(false);
+      expect(store.unreadablePaths()).toEqual(["b.md"]);
+    } finally {
+      cRelease();
+      await indexer.stop();
+    }
+  });
+
+  test("a note the pass could not read but a live edit then indexed keeps its fresh records (#694)", async () => {
+    const { vault, files, emit } = makeVault({
+      "b.md": "bravo",
+      "c.md": "charlie",
+    });
+    const { embedder } = fakeEmbeddingProvider();
+    let parked!: () => void;
+    const parkedAt = new Promise<void>((r) => (parked = r));
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const embed = embedder.embed;
+    embedder.embed = async (texts, role) => {
+      if (texts.some((t) => t.startsWith("charlie"))) {
+        parked();
+        await released;
+      }
+      return embed(texts, role);
+    };
+    const read = vault.read;
+    let failOnce = true;
+    vault.read = async (path) => {
+      if (path === "b.md" && failOnce) {
+        failOnce = false;
+        throw new Error("EBUSY b.md");
+      }
+      return read(path);
+    };
+    const indexer = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 5,
+    });
+    const pass = indexer.start();
+    await parkedAt;
+    // The pass has given up on b.md; a live edit now reads it fine.
+    files.set("b.md", "bravo two");
+    emit("modify", "b.md");
+    const end = Date.now() + 2000;
+    while (!store.hasRecords("b.md") && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(store.hasRecords("b.md")).toBe(true);
+    release();
+    await pass;
+    await indexer.stop();
+    expect(store.hasRecords("b.md")).toBe(true);
+    expect(store.unreadablePaths()).toEqual([]);
+    expect(store.isBuildComplete()).toBe(true);
+  });
+
+  test("a recorded note whose records look current is still read again by the next pass (#694)", async () => {
+    const { vault } = makeVault({ "a.md": "alpha" });
+    const { embedder } = fakeEmbeddingProvider();
+    const first = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await first.start();
+    await first.stop();
+    store.setUnreadablePaths(["a.md"]);
+    const reads: string[] = [];
+    const read = vault.read;
+    vault.read = async (path) => {
+      reads.push(path);
+      return read(path);
+    };
+    const next = createLiveIndexer({
+      vault,
+      chunker: fakeChunker,
+      embedder,
+      store,
+      debounceMs: 30,
+    });
+    await next.start();
+    await next.stop();
+    expect(reads).toContain("a.md");
+    expect(store.unreadablePaths()).toEqual([]);
+  });
+
   test("a path renamed or deleted while no indexer ran is pruned on the next start", async () => {
     const { vault, files } = makeVault({
       "old.md": "alpha",
@@ -782,6 +1285,11 @@ function wrapStoreWithFlushSpy(store: Awaited<ReturnType<typeof makeStore>>): {
     mtimeFor: (path) => store.mtimeFor(path),
     setMtime: (path, mtime) => store.setMtime(path, mtime),
     probe: () => store.probe(),
+    markBuildIncomplete: () => store.markBuildIncomplete(),
+    markBuildComplete: () => store.markBuildComplete(),
+    isBuildComplete: () => store.isBuildComplete(),
+    setUnreadablePaths: (paths) => store.setUnreadablePaths(paths),
+    unreadablePaths: () => store.unreadablePaths(),
     purge: (isExcluded) => store.purge(isExcluded),
     upsert: (records) => store.upsert(records),
     delete: (path) => store.delete(path),
@@ -1447,6 +1955,11 @@ function wrapStoreWithWriteSpy(store: Awaited<ReturnType<typeof makeStore>>): {
     mtimeFor: (path) => store.mtimeFor(path),
     setMtime: (path, mtime) => store.setMtime(path, mtime),
     probe: () => store.probe(),
+    markBuildIncomplete: () => store.markBuildIncomplete(),
+    markBuildComplete: () => store.markBuildComplete(),
+    isBuildComplete: () => store.isBuildComplete(),
+    setUnreadablePaths: (paths) => store.setUnreadablePaths(paths),
+    unreadablePaths: () => store.unreadablePaths(),
     purge: (isExcluded) => store.purge(isExcluded),
     upsert: (records) => {
       upserts++;
