@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import type { App } from "obsidian";
 import { buildObsidianUri } from "../services/buildObsidianUri";
 import {
@@ -10,13 +11,15 @@ import {
 import { resolveTFile } from "../services/resolveTFile";
 import { errorJson, successJson } from "../services/responseBuilders";
 
-export const getFileInfoSchema = type({
-  name: '"get_file_info"',
-  arguments: {
-    path: type("string>0").describe("Vault-relative path to the file."),
-  },
-}).describe(
-  "Describes a file without reading its body: name, extension, `kind`, MIME type, size, `ctime`/`mtime`, `obsidian://` URI, backlink counts and outgoing-link counts. For markdown notes, `markdown` adds counts of frontmatter keys, headings, tags, links, embeds, list items and tasks. Read-only, metadata cache only; use `get_vault_file` for content.",
+export const getFileInfoSchema = lazyToolSchema("get_file_info", () =>
+  type({
+    name: '"get_file_info"',
+    arguments: {
+      path: type("string>0").describe("Vault-relative path to the file."),
+    },
+  }).describe(
+    "Describes a file without reading its body: name, extension, `kind`, MIME type, size, `ctime`/`mtime`, `obsidian://` URI, backlink counts and outgoing-link counts. For markdown notes, `markdown` adds counts of frontmatter keys, headings, tags, links, embeds, list items and tasks. Read-only, metadata cache only; use `get_vault_file` for content.",
+  ),
 );
 
 export type GetFileInfoContext = {

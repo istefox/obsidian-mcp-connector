@@ -39,7 +39,7 @@ function seed(): void {
 
 describe("search_files_by_name", () => {
   test("schema declares the tool name", () => {
-    expect(searchFilesByNameSchema.get("name").toString()).toContain(
+    expect(searchFilesByNameSchema.schema().get("name").toString()).toContain(
       "search_files_by_name",
     );
   });

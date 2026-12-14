@@ -12,7 +12,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_backlinks tool", () => {
   test("schema declares the tool name", () => {
-    expect(getBacklinksSchema.get("name")?.toString()).toContain(
+    expect(getBacklinksSchema.schema().get("name")?.toString()).toContain(
       "get_backlinks",
     );
   });

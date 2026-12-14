@@ -1,21 +1,26 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import type { App } from "obsidian";
 import { comparePaths } from "../services/pathUtils";
 
-export const getFilesByTagSchema = type({
-  name: '"get_files_by_tag"',
-  arguments: {
-    tag: type("string>0").describe(
-      "Tag to search for. The leading `#` is optional and matching is case-insensitive.",
-    ),
-    "includeNested?": type("boolean").describe(
-      'When `true` (default), `tag="#project"` matches `#project`, `#project/active`, `#project/archived`, etc., mirroring Obsidian\'s hierarchical tag pane behaviour. When `false`, only exact matches are returned.',
-    ),
-    "limit?": type("number>0").describe("Max results returned (default 200)."),
-  },
-}).describe(
-  "Returns all vault files tagged with the given tag, with per-file occurrence count. Aggregates inline `#tags` and frontmatter tags via Obsidian's metadata cache (`getAllTags`). Sorted by occurrence count descending, with file path tiebreaker for determinism. Always read-only.",
+export const getFilesByTagSchema = lazyToolSchema("get_files_by_tag", () =>
+  type({
+    name: '"get_files_by_tag"',
+    arguments: {
+      tag: type("string>0").describe(
+        "Tag to search for. The leading `#` is optional and matching is case-insensitive.",
+      ),
+      "includeNested?": type("boolean").describe(
+        'When `true` (default), `tag="#project"` matches `#project`, `#project/active`, `#project/archived`, etc., mirroring Obsidian\'s hierarchical tag pane behaviour. When `false`, only exact matches are returned.',
+      ),
+      "limit?": type("number>0").describe(
+        "Max results returned (default 200).",
+      ),
+    },
+  }).describe(
+    "Returns all vault files tagged with the given tag, with per-file occurrence count. Aggregates inline `#tags` and frontmatter tags via Obsidian's metadata cache (`getAllTags`). Sorted by occurrence count descending, with file path tiebreaker for determinism. Always read-only.",
+  ),
 );
 
 export type GetFilesByTagContext = {

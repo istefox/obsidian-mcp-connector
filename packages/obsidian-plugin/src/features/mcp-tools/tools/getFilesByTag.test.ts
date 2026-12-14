@@ -11,7 +11,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_files_by_tag tool", () => {
   test("schema declares the tool name", () => {
-    expect(getFilesByTagSchema.get("name")?.toString()).toContain(
+    expect(getFilesByTagSchema.schema().get("name")?.toString()).toContain(
       "get_files_by_tag",
     );
   });

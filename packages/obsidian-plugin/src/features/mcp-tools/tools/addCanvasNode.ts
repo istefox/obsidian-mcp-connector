@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import { ensureParentFolderExists } from "$/features/mcp-tools/services/ensureFolderExists";
@@ -13,23 +14,25 @@ import {
 import { errorJson, successJson } from "../services/responseBuilders";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 
-export const addCanvasNodeSchema = type({
-  name: '"add_canvas_node"',
-  arguments: {
-    path: "string>0",
-    type: '"text" | "file" | "link"',
-    "text?": "string",
-    "file?": "string>0",
-    "subpath?": "string",
-    "url?": "string>0",
-    "color?": "string",
-    "x?": "number",
-    "y?": "number",
-    "width?": "number",
-    "height?": "number",
-  },
-}).describe(
-  "Adds a node (text, file, or link) to a canvas. Creates the canvas if it does not exist.",
+export const addCanvasNodeSchema = lazyToolSchema("add_canvas_node", () =>
+  type({
+    name: '"add_canvas_node"',
+    arguments: {
+      path: "string>0",
+      type: '"text" | "file" | "link"',
+      "text?": "string",
+      "file?": "string>0",
+      "subpath?": "string",
+      "url?": "string>0",
+      "color?": "string",
+      "x?": "number",
+      "y?": "number",
+      "width?": "number",
+      "height?": "number",
+    },
+  }).describe(
+    "Adds a node (text, file, or link) to a canvas. Creates the canvas if it does not exist.",
+  ),
 );
 
 export type AddCanvasNodeContext = {

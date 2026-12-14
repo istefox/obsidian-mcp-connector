@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { type App } from "obsidian";
 import { resolveTFile } from "../services/resolveTFile";
 import {
@@ -9,19 +10,23 @@ import {
 import { errorJson, successJson } from "../services/responseBuilders";
 import { withVaultWriteLock } from "../services/vaultWriteLock";
 
-export const connectCanvasNodesSchema = type({
-  name: '"connect_canvas_nodes"',
-  arguments: {
-    path: "string>0",
-    fromNode: "string>0",
-    toNode: "string>0",
-    "fromSide?": '"top" | "right" | "bottom" | "left"',
-    "toSide?": '"top" | "right" | "bottom" | "left"',
-    "label?": "string",
-    "color?": "string",
-  },
-}).describe(
-  "Adds an edge between two existing nodes in a canvas. Both node ids must exist.",
+export const connectCanvasNodesSchema = lazyToolSchema(
+  "connect_canvas_nodes",
+  () =>
+    type({
+      name: '"connect_canvas_nodes"',
+      arguments: {
+        path: "string>0",
+        fromNode: "string>0",
+        toNode: "string>0",
+        "fromSide?": '"top" | "right" | "bottom" | "left"',
+        "toSide?": '"top" | "right" | "bottom" | "left"',
+        "label?": "string",
+        "color?": "string",
+      },
+    }).describe(
+      "Adds an edge between two existing nodes in a canvas. Both node ids must exist.",
+    ),
 );
 
 export type ConnectCanvasNodesContext = {

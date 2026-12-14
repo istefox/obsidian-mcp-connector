@@ -53,7 +53,7 @@ async function doc() {
 
 describe("delete_canvas_node", () => {
   test("schema declares the tool name", () => {
-    expect(deleteCanvasNodeSchema.get("name").toString()).toContain(
+    expect(deleteCanvasNodeSchema.schema().get("name").toString()).toContain(
       "delete_canvas_node",
     );
   });

@@ -39,7 +39,7 @@ function seedVault(): void {
 
 describe("list_attachments", () => {
   test("schema declares the tool name", () => {
-    expect(listAttachmentsSchema.get("name").toString()).toContain(
+    expect(listAttachmentsSchema.schema().get("name").toString()).toContain(
       "list_attachments",
     );
   });

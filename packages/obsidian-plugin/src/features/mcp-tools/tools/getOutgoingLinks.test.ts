@@ -14,7 +14,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_outgoing_links tool", () => {
   test("schema declares the tool name", () => {
-    expect(getOutgoingLinksSchema.get("name")?.toString()).toContain(
+    expect(getOutgoingLinksSchema.schema().get("name")?.toString()).toContain(
       "get_outgoing_links",
     );
   });

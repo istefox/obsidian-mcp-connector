@@ -11,7 +11,9 @@ beforeEach(() => resetMockVault());
 
 describe("get_canvas tool", () => {
   test("schema declares the tool name", () => {
-    expect(getCanvasSchema.get("name")?.toString()).toContain("get_canvas");
+    expect(getCanvasSchema.schema().get("name")?.toString()).toContain(
+      "get_canvas",
+    );
   });
 
   test("returns structured result for an empty canvas", async () => {

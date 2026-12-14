@@ -34,10 +34,10 @@ async function content(path = "plan.md") {
 
 describe("set_task_status", () => {
   test("schema: name, enum status, single-char marker", () => {
-    expect(setTaskStatusSchema.get("name").toString()).toContain(
+    expect(setTaskStatusSchema.schema().get("name").toString()).toContain(
       "set_task_status",
     );
-    const args = setTaskStatusSchema.get("arguments");
+    const args = setTaskStatusSchema.schema().get("arguments");
     expect(() =>
       args.assert({ path: "a.md", line: 0, status: "maybe" }),
     ).toThrow();

@@ -110,7 +110,7 @@ function mockPluginWithTemplater(
 
 describe("execute_template tool", () => {
   test("schema declares the tool name", () => {
-    expect(executeTemplateSchema.get("name")?.toString()).toContain(
+    expect(executeTemplateSchema.schema().get("name")?.toString()).toContain(
       "execute_template",
     );
   });

@@ -6,7 +6,7 @@ beforeEach(() => resetMockVault());
 
 describe("list_bookmarks tool", () => {
   test("schema declares the tool name", () => {
-    expect(listBookmarksSchema.get("name")?.toString()).toContain(
+    expect(listBookmarksSchema.schema().get("name")?.toString()).toContain(
       "list_bookmarks",
     );
   });

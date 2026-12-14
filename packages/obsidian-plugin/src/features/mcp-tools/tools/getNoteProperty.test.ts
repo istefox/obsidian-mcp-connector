@@ -15,7 +15,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_note_property tool", () => {
   test("schema declares the tool name", () => {
-    expect(getNotePropertySchema.get("name")?.toString()).toContain(
+    expect(getNotePropertySchema.schema().get("name")?.toString()).toContain(
       "get_note_property",
     );
   });

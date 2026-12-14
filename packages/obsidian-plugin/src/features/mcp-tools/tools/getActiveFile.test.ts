@@ -12,7 +12,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_active_file tool", () => {
   test("schema declares the tool name", () => {
-    const name = getActiveFileSchema.get("name");
+    const name = getActiveFileSchema.schema().get("name");
     expect(name?.toString()).toContain("get_active_file");
   });
 

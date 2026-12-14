@@ -32,7 +32,7 @@ function parse(result: { content: Array<{ text: string }> }) {
 
 describe("list_vault_folders tool", () => {
   test("schema declares the tool name", () => {
-    expect(listVaultFoldersSchema.get("name")?.toString()).toContain(
+    expect(listVaultFoldersSchema.schema().get("name")?.toString()).toContain(
       "list_vault_folders",
     );
   });

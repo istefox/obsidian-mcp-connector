@@ -12,7 +12,7 @@ beforeEach(() => resetMockVault());
 
 describe("get_note_outline tool", () => {
   test("schema declares the tool name", () => {
-    expect(getNoteOutlineSchema.get("name")?.toString()).toContain(
+    expect(getNoteOutlineSchema.schema().get("name")?.toString()).toContain(
       "get_note_outline",
     );
   });

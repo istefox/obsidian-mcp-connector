@@ -1,4 +1,5 @@
 import { type } from "arktype";
+import { lazyToolSchema } from "$/shared/lazyToolSchema";
 import { errorJson, successText } from "../services/responseBuilders";
 import { resolveHeadingForUri } from "../services/anchorTargets";
 import {
@@ -8,16 +9,18 @@ import {
 } from "../services/buildObsidianUri";
 import type { App } from "obsidian";
 
-export const getActiveFileSchema = type({
-  name: '"get_active_file"',
-  arguments: {
-    "format?": '"markdown"|"json"',
-    "heading?": type("string>0").describe(
-      "A heading in the file. When present, the returned obsidian:// URI navigates directly to it. Use get_note_outline to discover a file's headings.",
-    ),
-  },
-}).describe(
-  "Returns content of the currently active note. Default format is markdown; pass format=json to receive an object with content, frontmatter, tags, stat, and path.",
+export const getActiveFileSchema = lazyToolSchema("get_active_file", () =>
+  type({
+    name: '"get_active_file"',
+    arguments: {
+      "format?": '"markdown"|"json"',
+      "heading?": type("string>0").describe(
+        "A heading in the file. When present, the returned obsidian:// URI navigates directly to it. Use get_note_outline to discover a file's headings.",
+      ),
+    },
+  }).describe(
+    "Returns content of the currently active note. Default format is markdown; pass format=json to receive an object with content, frontmatter, tags, stat, and path.",
+  ),
 );
 
 export type GetActiveFileContext = {

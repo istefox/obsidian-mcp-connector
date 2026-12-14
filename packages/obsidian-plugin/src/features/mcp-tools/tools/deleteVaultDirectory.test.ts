@@ -16,9 +16,9 @@ beforeEach(() => resetMockVault());
 
 describe("delete_vault_directory tool", () => {
   test("schema declares the tool name", () => {
-    expect(deleteVaultDirectorySchema.get("name")?.toString()).toContain(
-      "delete_vault_directory",
-    );
+    expect(
+      deleteVaultDirectorySchema.schema().get("name")?.toString(),
+    ).toContain("delete_vault_directory");
   });
 
   test("deletes an empty directory (default recursive=false)", async () => {

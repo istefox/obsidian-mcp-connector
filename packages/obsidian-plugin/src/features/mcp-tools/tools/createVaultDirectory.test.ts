@@ -15,9 +15,9 @@ beforeEach(() => resetMockVault());
 
 describe("create_vault_directory tool", () => {
   test("schema declares the tool name", () => {
-    expect(createVaultDirectorySchema.get("name")?.toString()).toContain(
-      "create_vault_directory",
-    );
+    expect(
+      createVaultDirectorySchema.schema().get("name")?.toString(),
+    ).toContain("create_vault_directory");
   });
 
   test("creates a single new directory", async () => {

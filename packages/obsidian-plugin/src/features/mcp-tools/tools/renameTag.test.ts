@@ -137,9 +137,12 @@ describe("rename_tag helpers", () => {
 
 describe("rename_tag", () => {
   test("schema declares the tool name and the string[] scope", () => {
-    expect(renameTagSchema.get("name").toString()).toContain("rename_tag");
+    expect(renameTagSchema.schema().get("name").toString()).toContain(
+      "rename_tag",
+    );
     expect(() =>
       renameTagSchema
+        .schema()
         .get("arguments")
         .assert({ tag: "a", newTag: "b", scope: "x" }),
     ).toThrow();
