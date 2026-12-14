@@ -7,12 +7,20 @@ import {
   type PipelineLoadOpts,
 } from "./embedder";
 import { withSentenceEmbedding } from "./sentenceEmbeddingPipeline";
-import { fakeLib, fakeWorker, type FakeWorker } from "./embeddingWorkerTestKit";
+import {
+  fakeLib,
+  fakeWorker,
+  type FakeLib,
+  type FakeWorker,
+} from "./embeddingWorkerTestKit";
+import { createModelDownloader } from "./modelDownloader";
 import { ORT_WASM_PATHS } from "./ortWasmPaths";
 import {
   createWorkerPipelineFactory,
   workerPoolSize,
 } from "./workerPipelineFactory";
+
+type FakeLibLoad = FakeLib["loads"][number];
 
 function mainThread() {
   const calls: { model: string; opts: PipelineLoadOpts | undefined }[] = [];
@@ -61,6 +69,9 @@ describe("createWorkerPipelineFactory", () => {
     expect(Array.from((await pipe("x")).data)).toEqual([1, 2]);
   });
 
+  // Also the guard for the vector probe (#680): the factory applies no
+  // precision rule, so a quantized load with no `backend` still reaches
+  // WebGPU. The rule lives in the model downloader.
   test("a WebGPU model stays on the main thread, untouched", async () => {
     const main = mainThread();
     const { spawned, spawn } = workers();
@@ -236,6 +247,70 @@ describe("createWorkerPipelineFactory", () => {
  * logs on which path: the worker factory after a worker load, `inner` on
  * every path that ends on the main thread, and never both for one load.
  */
+describe("where each shipped model runs on a WebGPU machine (#680)", () => {
+  async function loadThroughDownloader(
+    dtype: PipelineLoadOpts["dtype"],
+  ): Promise<{ mainCalls: number; workerLoads: FakeLibLoad[] }> {
+    const main = mainThread();
+    const { lib, spawn } = workers();
+    const downloader = createModelDownloader({
+      innerFactory: createWorkerPipelineFactory({
+        inner: main.inner,
+        spawn,
+        probe: async () => "webgpu",
+      }),
+      ...(dtype !== undefined ? { dtype } : {}),
+    });
+    await downloader.factory("model");
+    return { mainCalls: main.calls.length, workerLoads: lib.loads };
+  }
+
+  test("quantized weights (E5, q8): a WASM worker, with the WASM dtype", async () => {
+    const { mainCalls, workerLoads } = await loadThroughDownloader({
+      wasm: "q8",
+      webgpu: "q8",
+    });
+    expect(mainCalls).toBe(0);
+    expect(workerLoads).toEqual([
+      { model: "model", device: "cpu", dtype: "q8" },
+    ]);
+  });
+
+  test("no dtype (MiniLM, fp32 by default): WebGPU on the main thread", async () => {
+    const { mainCalls, workerLoads } = await loadThroughDownloader(undefined);
+    expect(mainCalls).toBe(1);
+    expect(workerLoads).toEqual([]);
+  });
+
+  test("explicit fp32: WebGPU on the main thread", async () => {
+    const { mainCalls, workerLoads } = await loadThroughDownloader("fp32");
+    expect(mainCalls).toBe(1);
+    expect(workerLoads).toEqual([]);
+  });
+
+  test("a pinned model whose worker cannot start falls back to WASM, not WebGPU", async () => {
+    const main = mainThread();
+    const downloader = createModelDownloader({
+      innerFactory: createWorkerPipelineFactory({
+        inner: main.inner,
+        spawn: null,
+        probe: async () => "webgpu",
+      }),
+      dtype: { wasm: "q8", webgpu: "q8" },
+    });
+
+    await downloader.factory("model");
+
+    // The pin rides the load options, so the main thread loads on WASM.
+    expect(main.calls).toEqual([
+      {
+        model: "model",
+        opts: { dtype: { wasm: "q8", webgpu: "q8" }, backend: "wasm" },
+      },
+    ]);
+  });
+});
+
 describe("model backend log", () => {
   const LINE = "semantic-search: model backend";
   let lines: unknown[] = [];

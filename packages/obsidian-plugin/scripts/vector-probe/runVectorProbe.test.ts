@@ -7,6 +7,11 @@ import type {
   VectorProbeHook,
   VectorProbeModel,
 } from "../../src/features/semantic-search/services/vectorProbeHook";
+import {
+  fakeLib,
+  fakeWorker,
+} from "../../src/features/semantic-search/services/embeddingWorkerTestKit";
+import { createWorkerPipelineFactory } from "../../src/features/semantic-search/services/workerPipelineFactory";
 import { formatReport } from "./formatReport";
 import { runVectorProbe } from "./runVectorProbe";
 
@@ -35,6 +40,11 @@ type Behaviour = {
    */
   wasmTakeover?: boolean;
   failWebgpu?: string;
+  /**
+   * A factory that reroutes the load it was asked to run on WebGPU to a
+   * WASM worker: what a precision rule inside the factory would do (#680).
+   */
+  webgpuRerouted?: boolean;
 };
 
 type Load = { model: string; opts: PipelineLoadOpts | undefined };
@@ -82,7 +92,11 @@ function fakeHook(
         if (behaviour.wasmTakeover) ranHere++;
         return rowsFor(asTexts(input), "pooled");
       };
-      if (backend === "wasm" && behaviour.wasmInWorker !== false) {
+      const inWorker =
+        backend === "wasm"
+          ? behaviour.wasmInWorker !== false
+          : behaviour.webgpuRerouted === true;
+      if (inWorker) {
         // The worker pipeline: the sentence readout runs over there.
         pipe.acceptsPriority = true;
         pipe.mainThreadCalls = () => ranHere;
@@ -188,6 +202,64 @@ describe("runVectorProbe", () => {
     // As shipped passes no dtype at all, as production does.
     expect(loads[0]!.opts).toEqual({});
     expect(loads[1]!.opts).toEqual({ backend: "wasm" });
+  });
+
+  test("a WebGPU run that came back from a worker makes the case invalid, never ok", async () => {
+    // Both sides are WASM here, so the vectors agree: without the thread
+    // check this would read as "q8 is fine on WebGPU" (#680).
+    const { hook } = fakeHook([E5], { webgpuRerouted: true });
+
+    const result = (await runVectorProbe(hook, { sentences: SENTENCES }))
+      .cases[0]!;
+
+    expect(result.webgpu!.thread).toBe("worker");
+    expect(result.verdict).toBe("invalid");
+    expect(result.perSentence).toBeUndefined();
+    expect(result.notes).toEqual(["the WebGPU run came back from a worker"]);
+  });
+
+  test("the plugin's factory runs a quantized WebGPU load on WebGPU, even for a model production pins to WASM", async () => {
+    // The real worker factory under a fake library. Production pins E5 to
+    // WASM in its model downloader; the probe goes around the downloader,
+    // and its WebGPU side has to stay a WebGPU load or the case measures
+    // nothing.
+    const mainLoads: (PipelineLoadOpts | undefined)[] = [];
+    const lib = fakeLib((input) => {
+      const texts = Array.isArray(input) ? input : [input];
+      return {
+        data: new Float32Array(texts.flatMap((t) => HEALTHY[t] ?? [1, 1, 1])),
+        dims: [texts.length, 3],
+      };
+    });
+    const hook: VectorProbeHook = {
+      machineBackend: async () => "webgpu",
+      models: [{ ...E5, backend: "wasm" }],
+      pipelineFactory: createWorkerPipelineFactory({
+        probe: async () => "webgpu",
+        spawn: () => fakeWorker(lib),
+        inner: async (_model, _onProgress, opts) => {
+          mainLoads.push(opts);
+          // WebGPU, broken as measured: every sentence the same vector.
+          return async (input) => {
+            const n = Array.isArray(input) ? input.length : 1;
+            return {
+              data: new Float32Array(Array(n).fill([1, 1, 1]).flat()),
+              dims: [n, 3],
+            };
+          };
+        },
+      }),
+    };
+
+    const result = (await runVectorProbe(hook, { sentences: SENTENCES }))
+      .cases[0]!;
+
+    expect(mainLoads).toEqual([{ dtype: "q8" }]);
+    expect(lib.loads).toEqual([{ model: "e5-id", device: "cpu", dtype: "q8" }]);
+    expect(result.webgpu!.thread).toBe("main");
+    expect(result.wasm!.thread).toBe("worker");
+    expect(result.control).toBe(true);
+    expect(result.verdict).toBe("mismatch");
   });
 
   test("a WASM run that landed on the main thread makes the case invalid", async () => {

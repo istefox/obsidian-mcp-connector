@@ -14,9 +14,16 @@ import {
  * are computed on WASM instead of WebGPU, so every stored Gemma vector
  * is replaced. (Revision 1, sentence_embedding on WebGPU, only existed
  * on test builds.)
+ *
+ * multilingual-e5-base 1: vectors are computed on WASM. Its q8 weights
+ * on WebGPU ranked notes at random (#680, ADR-0034). The store does not
+ * record which backend made a vector, so this also replaces indexes
+ * built on machines without WebGPU, which were correct: accepted,
+ * against a format change to tell the two apart.
  */
 export const PROVIDER_VECTOR_REVISION: Readonly<Record<string, number>> = {
   "embedding-gemma-300m": 2,
+  "multilingual-e5-base": 1,
 };
 
 export const vectorRevisionFor = (providerKey: string): number =>
@@ -37,6 +44,7 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
   constructor(
     private adapter: VaultAdapter,
     private baseDir: string,
+    private beforeVersionDiscard?: (providerKey: string) => Promise<void>,
   ) {}
 
   storeFor(providerKey: string, vectorDim: number): EmbeddingStore {
@@ -48,6 +56,9 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
       indexPath: `${this.baseDir}/${providerKey}/embeddings.index.json`,
       vectorDim,
       vectorRevision: vectorRevisionFor(providerKey),
+      beforeVersionDiscard: this.beforeVersionDiscard
+        ? () => this.beforeVersionDiscard!(providerKey)
+        : undefined,
     });
     this.stores.set(providerKey, store);
     return store;
@@ -75,11 +86,17 @@ class EmbeddingStoreRegistryImpl implements EmbeddingStoreRegistry {
   }
 }
 
+/**
+ * `beforeVersionDiscard` runs before a store of this registry discards
+ * records an older format or vector revision wrote (see
+ * `EmbeddingStoreOpts.beforeVersionDiscard`).
+ */
 export function createEmbeddingStoreRegistry(
   adapter: VaultAdapter,
   baseDir: string,
+  beforeVersionDiscard?: (providerKey: string) => Promise<void>,
 ): EmbeddingStoreRegistry {
-  return new EmbeddingStoreRegistryImpl(adapter, baseDir);
+  return new EmbeddingStoreRegistryImpl(adapter, baseDir, beforeVersionDiscard);
 }
 
 /**

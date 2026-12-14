@@ -24,6 +24,7 @@ import {
   DEFAULT_MODEL,
   probeBackend,
   realPipelineFactory,
+  wasmPinForDtype,
   type DtypeSpec,
 } from "./embedder";
 import { installVectorProbeHook } from "./vectorProbeHook";
@@ -90,6 +91,61 @@ export function isIndexableFile(f: unknown): f is TFile {
 // downloaders.
 const GEMMA_DTYPE: DtypeSpec = { wasm: "q8", webgpu: "q4" };
 const E5_DTYPE: DtypeSpec = { wasm: "q8", webgpu: "q8" };
+// Where E5 runs follows from its dtype: quantized weights on WebGPU mean
+// WASM (#680). Its downloader derives the same value on its own; this
+// copy is for the provider and for the probe's model table.
+const E5_BACKEND = wasmPinForDtype(E5_DTYPE);
+
+const E5_PROVIDER_KEY: ProviderKey = "multilingual-e5-base";
+
+/**
+ * What the user reads when startup discarded stale indexes.
+ * `outdatedVectorKeys` are the ones discarded for their vectors, not
+ * their layout. E5 gets its own sentence there: its rebuild now runs on
+ * WASM, far slower than the WebGPU one it replaces, and "format upgraded"
+ * would not say why a healthy-looking index is gone (#680).
+ */
+export function staleStoresNotice(
+  staleKeys: readonly ProviderKey[],
+  outdatedVectorKeys: readonly ProviderKey[],
+  /** The selected provider's key, the only one rebuilt at startup. */
+  selectedKey: ProviderKey | null = null,
+): string {
+  const e5 = outdatedVectorKeys.includes(E5_PROVIDER_KEY);
+  const others = staleKeys.length - (e5 ? 1 : 0);
+  const parts: string[] = [];
+  if (others > 0) {
+    const rebuilding =
+      selectedKey !== null &&
+      selectedKey !== E5_PROVIDER_KEY &&
+      staleKeys.includes(selectedKey);
+    parts.push(
+      `Semantic search index format upgraded (${others} provider${others > 1 ? "s" : ""} migrated). ${
+        rebuilding
+          ? "Rebuilding automatically."
+          : "An index is rebuilt when its provider is selected."
+      }`,
+    );
+  }
+  if (e5) {
+    parts.push(
+      selectedKey === E5_PROVIDER_KEY
+        ? "The Multilingual E5 index was discarded: on some GPUs its vectors were wrong. Its rebuild runs on the CPU and can take hours on a large vault."
+        : "The Multilingual E5 index was discarded: on some GPUs its vectors were wrong. It is rebuilt when Multilingual E5 is selected again, on the CPU, which can take hours on a large vault.",
+    );
+  }
+  return `MCP Tools: ${parts.join(" ")}`;
+}
+
+/**
+ * Written before a DLC store is discarded at startup, removed once the
+ * rebuild that replaces it has finished. The discard is the only signal
+ * that a rebuild is owed, and it does not survive a restart: without
+ * this file, Obsidian closing before the rebuild starts would leave the
+ * index gone and nothing to bring it back (#680).
+ */
+export const rebuildPendingPath = (baseDir: string, key: string): string =>
+  `${baseDir}/${key}/rebuild.pending`;
 
 const START_RETRY_BASE_MS = 30_000;
 const START_RETRY_CAP_MS = 10 * 60_000;
@@ -203,19 +259,43 @@ export async function wireSemanticSearch(
   // data sits in RAM for providers that may never be queried this
   // session. Stores init lazily on first indexer/search use.
   const embeddingsBaseDir = `${pluginDir}/embeddings`;
-  const registry = createEmbeddingStoreRegistry(ssAdapter, embeddingsBaseDir);
-  const { staleKeys: staleProviderKeys, probedCounts } =
-    await probeAndWipeStaleStores(registry, ssAdapter, embeddingsBaseDir);
+  // Loading a store an older revision wrote discards its records, and the
+  // next flush writes it back empty: whatever loads it first (a rebuild,
+  // the hidden-folder purge, a live edit) records the rebuild owed before
+  // that, or loads nothing (#680). The native index needs no record, as
+  // at startup: its indexer runs on the first search whatever it holds.
+  const registry = createEmbeddingStoreRegistry(
+    ssAdapter,
+    embeddingsBaseDir,
+    (key) =>
+      key === "native-minilm-l6-v2"
+        ? Promise.resolve()
+        : ensurePendingRebuild(ssAdapter, embeddingsBaseDir, key),
+  );
+  const {
+    staleKeys: staleProviderKeys,
+    outdatedVectorKeys,
+    rebuildPendingKeys,
+    probedCounts,
+  } = await probeAndWipeStaleStores(registry, ssAdapter, embeddingsBaseDir);
 
-  if (staleProviderKeys.length > 0) {
-    const wipedCount = staleProviderKeys.length;
+  // Called once the selected provider is known, so the notice only
+  // promises a rebuild for the store that actually gets one.
+  const announceStaleStores = (selectedKey: ProviderKey | null) => {
+    if (staleProviderKeys.length === 0) return;
+    const text = staleStoresNotice(
+      staleProviderKeys,
+      outdatedVectorKeys,
+      selectedKey,
+    );
+    // The E5 sentence is longer and announces a slow rebuild: give it time.
+    const durationMs = outdatedVectorKeys.includes(E5_PROVIDER_KEY)
+      ? 20_000
+      : 8000;
     plugin.app.workspace.onLayoutReady(() => {
-      new Notice(
-        `MCP Tools: Semantic search index format upgraded (${wipedCount} provider${wipedCount > 1 ? "s" : ""} migrated). Rebuilding automatically.`,
-        8000,
-      );
+      new Notice(text, durationMs);
     });
-  }
+  };
 
   // WASM inference runs in a Web Worker; WebGPU models, and every model
   // when no worker can start, stay on the main thread (ADR-0036).
@@ -254,6 +334,7 @@ export async function wireSemanticSearch(
             label: "Multilingual E5 base",
             modelId: MULTILINGUAL_E5_MODEL_ID,
             dtype: E5_DTYPE,
+            ...(E5_BACKEND !== undefined ? { backend: E5_BACKEND } : {}),
             maxInputTokens: 512,
             queryPrefix: "query: ",
             passagePrefix: "passage: ",
@@ -299,10 +380,16 @@ export async function wireSemanticSearch(
   // everywhere but WASM: 1.23 GB for Gemma and 1.11 GB for E5 on WebGPU
   // (#597). Gemma has a 4-bit build (~197 MB) that WebGPU supports; fp16
   // and q4f16 do not work for it. E5's q4 is 823 MB, so it keeps q8.
+  // Since #680 neither model reaches WebGPU: quantized weights give wrong
+  // vectors there, and a model downloader pins such a dtype to WASM
+  // (`wasmPinForDtype`). The WebGPU entries stay as what the vector probe
+  // forces on that backend, and as what the rule reads.
   const gemmaDownloader = createModelDownloader({
     innerFactory: pipelineFactory,
     dtype: GEMMA_DTYPE,
-    // Gemma's vectors are wrong on WebGPU (ADR-0034).
+    // Gemma's vectors are wrong on WebGPU (ADR-0034). Stated on its own,
+    // though its q4 would pin it anyway: the provider reads the same
+    // constant for its input cap.
     backend: EMBEDDING_GEMMA_BACKEND,
   });
   const gemmaProvider = createEmbeddingGemmaProvider(gemmaDownloader.factory);
@@ -310,7 +397,10 @@ export async function wireSemanticSearch(
     innerFactory: pipelineFactory,
     dtype: E5_DTYPE,
   });
-  const e5Provider = createMultilingualE5Provider(e5Downloader.factory);
+  const e5Provider = createMultilingualE5Provider(
+    e5Downloader.factory,
+    E5_BACKEND,
+  );
 
   const embeddingProviders = {
     "embedding-gemma-300m": gemmaProvider,
@@ -503,9 +593,26 @@ export async function wireSemanticSearch(
     // settles once stop() has cut it short.
     const _completingRebuilds = new Set<Promise<void>>();
     const _rebuildErrors = new Map<string, string>();
+    // Builds scheduled for onLayoutReady at startup. They count as
+    // building already, so a search in that window answers
+    // index_building rather than "not built, click Rebuild".
+    const _queuedRebuilds = new Set<string>();
+    // Stores found stale at this start and not yet rebuilt. Their rebuild
+    // replaces them (prune, migration, rewrite), so it starts only once
+    // the rebuild owed is recorded on disk, whoever starts it: the start
+    // itself, a provider switch or the Rebuild button. A current store
+    // needs no record: its build resumes from its own checkpoint.
+    const _staleStores = new Set<string>(
+      staleProviderKeys.filter((k) => k !== "native-minilm-l6-v2"),
+    );
     state.isRebuildingFor = (providerKey: string) =>
-      _rebuildingProviders.has(providerKey);
+      _rebuildingProviders.has(providerKey) || _queuedRebuilds.has(providerKey);
     state.dlcRebuildErrors = _rebuildErrors;
+    // Per provider, the pre-flight of the last rebuild started: the
+    // refusal message, or null once it is under way.
+    const _rebuildPreflights = new Map<string, Promise<string | null>>();
+    state.rebuildStartRefusal = (providerKey: string) =>
+      _rebuildPreflights.get(providerKey) ?? Promise.resolve(null);
     state.startRebuildFor = (providerKey: string) => {
       // After teardown nothing may build or start an indexer: it would
       // be untracked and keep receiving vault events.
@@ -529,10 +636,44 @@ export async function wireSemanticSearch(
         state.dlcIndexers?.set(providerKey, dlcIndexer);
       }
 
-      const work = existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      const begin = () =>
+        existing ? dlcIndexer.rebuildAll() : dlcIndexer.start();
+      const recorded = _staleStores.has(providerKey)
+        ? ensurePendingRebuild(ssAdapter, embeddingsBaseDir, providerKey)
+        : null;
+      _rebuildPreflights.set(
+        providerKey,
+        recorded
+          ? recorded.then(
+              () => null,
+              (err: unknown) =>
+                err instanceof Error ? err.message : String(err),
+            )
+          : Promise.resolve(null),
+      );
+      const work: Promise<boolean> = recorded
+        ? recorded.then(
+            async () => {
+              if (closed) return false;
+              await begin();
+              return true;
+            },
+            (err: unknown) => {
+              // Not started, so not kept: a later attempt starts it afresh.
+              if (
+                !existing &&
+                state.dlcIndexers?.get(providerKey) === dlcIndexer
+              ) {
+                state.dlcIndexers.delete(providerKey);
+              }
+              throw err;
+            },
+          )
+        : begin().then(() => true);
 
       work
-        .then(() => {
+        .then((ran) => {
+          if (!ran) return;
           // A rebuild that stop() cut short returns as if it had finished.
           // Only teardown stops a DLC indexer, so a closed wiring means the
           // index is partial: leave it unready and the banner up, and touch
@@ -541,6 +682,11 @@ export async function wireSemanticSearch(
           const completion = (async () => {
             const dlcStore = registry.storeFor(providerKey, ep.dimensions);
             await dlcStore.flush();
+            // The rebuild owed since a discard is now on disk.
+            _staleStores.delete(providerKey);
+            await ssAdapter
+              .remove(rebuildPendingPath(embeddingsBaseDir, providerKey))
+              .catch(() => {});
             // Teardown may have started during the flush. It waits for this
             // step, but it must not find the provider swapped in behind it.
             if (closed) return;
@@ -617,14 +763,25 @@ export async function wireSemanticSearch(
     // during onload() — Obsidian's vault scan is still in flight.
     // Firing earlier silently produces a 0-chunk rebuild and the .then()
     // flush writes an empty store.
+    // A pending rebuild may also date from an earlier start that closed
+    // before this callback ran (#680).
     const activeRegistryKey = settingToRegistryKey[state.settings.provider];
-    if (activeRegistryKey && staleProviderKeys.includes(activeRegistryKey)) {
-      plugin.app.workspace.onLayoutReady(() => {
-        if (activeRegistryKey === "native-minilm-l6-v2") {
+    announceStaleStores(activeRegistryKey ?? null);
+    if (activeRegistryKey === "native-minilm-l6-v2") {
+      if (staleProviderKeys.includes(activeRegistryKey)) {
+        plugin.app.workspace.onLayoutReady(() => {
           state.startIndexerIfNeeded?.();
-        } else {
-          state.startRebuildFor?.(activeRegistryKey);
-        }
+        });
+      }
+    } else if (
+      activeRegistryKey &&
+      (staleProviderKeys.includes(activeRegistryKey) ||
+        rebuildPendingKeys.includes(activeRegistryKey))
+    ) {
+      _queuedRebuilds.add(activeRegistryKey);
+      plugin.app.workspace.onLayoutReady(() => {
+        _queuedRebuilds.delete(activeRegistryKey);
+        state.startRebuildFor?.(activeRegistryKey);
       });
     }
 
@@ -704,6 +861,7 @@ export async function wireSemanticSearch(
     });
     return state;
   } else {
+    announceStaleStores(null);
     uninstallVectorProbe?.();
     logger.error("Semantic search setup failed", {
       error: semanticResult.error,
@@ -740,13 +898,28 @@ export async function purgeExcludedFromStores(
 ): Promise<number> {
   if (policy.isEmpty) return 0;
   let removed = 0;
+  const failures: string[] = [];
   for (const key of ALL_PROVIDER_KEYS) {
     const store = registry.storeFor(key, PROVIDER_DIMS[key]);
     // Skip a store that is empty in memory AND absent on disk: probing
     // is a sidecar read, while initializing would pull the whole bin of
     // a provider this vault may never have used.
     if (store.size() === 0 && (await store.probe()) === null) continue;
-    removed += await store.purge((path) => policy.isExcluded(path));
+    // One index that cannot be purged (a stale one whose rebuild cannot
+    // be recorded, #680) does not keep the others holding the hidden
+    // notes: purge the rest, then report it where the user clicked.
+    try {
+      removed += await store.purge((path) => policy.isExcluded(path));
+    } catch (err) {
+      failures.push(
+        `${key}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(
+      `hidden folders could not be removed from every semantic index (${failures.join("; ")})`,
+    );
   }
   return removed;
 }
@@ -760,15 +933,61 @@ export async function purgeExcludedFromStores(
  * needs no user confirmation. Extracted from wireSemanticSearch so this
  * (the riskiest startup path) is unit-testable with an in-memory adapter.
  */
+/**
+ * Write {@link rebuildPendingPath} and check it landed. Throws when it
+ * did not, so the caller can leave the store untouched.
+ */
+/**
+ * {@link recordPendingRebuild} unless the marker is already on disk: a
+ * record that exists is not put at risk by writing it again.
+ */
+export async function ensurePendingRebuild(
+  adapter: VaultAdapter,
+  baseDir: string,
+  key: string,
+): Promise<void> {
+  const present = await adapter
+    .exists(rebuildPendingPath(baseDir, key))
+    .catch(() => false);
+  if (!present) await recordPendingRebuild(adapter, baseDir, key);
+}
+
+export async function recordPendingRebuild(
+  adapter: VaultAdapter,
+  baseDir: string,
+  key: string,
+): Promise<void> {
+  const pending = rebuildPendingPath(baseDir, key);
+  try {
+    await adapter.mkdir(`${baseDir}/${key}`);
+    await adapter.write(pending, "");
+    if (!(await adapter.exists(pending))) {
+      throw new Error("the marker is missing after its write");
+    }
+  } catch (err) {
+    throw new Error(
+      `could not record the rebuild on disk, so it did not start: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 export async function probeAndWipeStaleStores(
   registry: EmbeddingStoreRegistry,
   adapter: VaultAdapter,
   baseDir: string,
 ): Promise<{
   staleKeys: ProviderKey[];
+  /** The stale stores whose vectors predate the provider's revision. */
+  outdatedVectorKeys: ProviderKey[];
+  /**
+   * DLC stores discarded at this start or an earlier one whose rebuild
+   * has not finished yet: their {@link rebuildPendingPath} file exists.
+   */
+  rebuildPendingKeys: ProviderKey[];
   probedCounts: Partial<Record<ProviderKey, number>>;
 }> {
   const staleKeys: ProviderKey[] = [];
+  const outdatedVectorKeys: ProviderKey[] = [];
   const probedCounts: Partial<Record<ProviderKey, number>> = {};
   for (const key of ALL_PROVIDER_KEYS) {
     const probed = await registry.storeFor(key, PROVIDER_DIMS[key]).probe();
@@ -780,6 +999,9 @@ export async function probeAndWipeStaleStores(
         probed.revision < vectorRevisionFor(key))
     ) {
       staleKeys.push(key);
+      if (probed.revision < vectorRevisionFor(key)) {
+        outdatedVectorKeys.push(key);
+      }
     } else if (
       probed.version === FORMAT_VERSION &&
       probed.revision === vectorRevisionFor(key) &&
@@ -792,6 +1014,26 @@ export async function probeAndWipeStaleStores(
 
   for (const key of staleKeys) {
     const dirPath = `${baseDir}/${key}`;
+    // Record the owed rebuild before discarding anything, so a restart
+    // in between cannot lose it. The native index needs none: its
+    // indexer starts on the first search whatever the store holds.
+    // If that record cannot be written, keep the stale store: it is not
+    // served (it is not marked ready), and the next start finds it
+    // stale again and retries, where a wipe would leave it "never built".
+    if (key !== "native-minilm-l6-v2") {
+      try {
+        await recordPendingRebuild(adapter, baseDir, key);
+      } catch (err) {
+        logger.warn(
+          "semantic-search: failed to record a pending rebuild, stale index kept",
+          {
+            dir: dirPath,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        );
+        continue;
+      }
+    }
     try {
       // A stale store may be in the legacy single-pair layout, the
       // segmented layout, or (mid-migration) both — remove every
@@ -820,5 +1062,15 @@ export async function probeAndWipeStaleStores(
     }
   }
 
-  return { staleKeys, probedCounts };
+  const rebuildPendingKeys: ProviderKey[] = [];
+  for (const key of ALL_PROVIDER_KEYS) {
+    if (key === "native-minilm-l6-v2") continue;
+    if (
+      await adapter.exists(rebuildPendingPath(baseDir, key)).catch(() => false)
+    ) {
+      rebuildPendingKeys.push(key);
+    }
+  }
+
+  return { staleKeys, outdatedVectorKeys, rebuildPendingKeys, probedCounts };
 }

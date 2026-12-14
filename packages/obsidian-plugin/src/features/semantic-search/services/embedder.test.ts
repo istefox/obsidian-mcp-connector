@@ -3,6 +3,7 @@ import {
   __resetBackendForTesting,
   buildPipelineOptions,
   chooseModelBackend,
+  wasmPinForDtype,
   createEmbedder,
   resolveBackend,
   type PipelineFactory,
@@ -546,6 +547,33 @@ describe("buildPipelineOptions", () => {
     expect(
       buildPipelineOptions("wasm", "q8", onProgress).progress_callback,
     ).toBe(onProgress);
+  });
+});
+
+describe("wasmPinForDtype (#680)", () => {
+  test("quantized weights on WebGPU pin the model to WASM", () => {
+    // Multilingual E5 as shipped, then EmbeddingGemma as shipped.
+    expect(wasmPinForDtype({ wasm: "q8", webgpu: "q8" })).toBe("wasm");
+    expect(wasmPinForDtype({ wasm: "q8", webgpu: "q4" })).toBe("wasm");
+    expect(wasmPinForDtype("q8")).toBe("wasm");
+    // Not measured, and not fp32: the rule is "fp32 only", not a list of
+    // the precisions that were seen to fail.
+    expect(wasmPinForDtype("fp16")).toBe("wasm");
+    expect(wasmPinForDtype({ webgpu: "q4f16" })).toBe("wasm");
+  });
+
+  test("fp32 on WebGPU leaves the model where the machine resolved", () => {
+    expect(wasmPinForDtype("fp32")).toBeUndefined();
+    expect(wasmPinForDtype({ wasm: "q8", webgpu: "fp32" })).toBeUndefined();
+  });
+
+  test("no dtype for WebGPU counts as fp32, the library's default there", () => {
+    // MiniLM as shipped: no dtype at all, `onnx/model.onnx` on WebGPU.
+    // An assumption about transformers.js, written down here so a change
+    // of that default has a test to argue with.
+    expect(wasmPinForDtype(undefined)).toBeUndefined();
+    expect(wasmPinForDtype({ wasm: "q8" })).toBeUndefined();
+    expect(wasmPinForDtype({})).toBeUndefined();
   });
 });
 

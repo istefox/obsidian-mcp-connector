@@ -3,6 +3,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   isIndexableFile,
   probeAndWipeStaleStores,
+  rebuildPendingPath,
+  staleStoresNotice,
   purgeExcludedFromStores,
   wireSemanticSearch,
 } from "./productionWiring";
@@ -14,6 +16,7 @@ import { createEmbeddingGemmaProvider } from "./embeddingGemmaProvider";
 import { applySettings } from "..";
 import type { SemanticIndexer } from "./indexer";
 import {
+  createEmbeddingStore,
   FORMAT_VERSION,
   type EmbeddingRecord,
   type VaultAdapter,
@@ -203,6 +206,49 @@ describe("probeAndWipeStaleStores", () => {
     ).toBe(false);
   });
 
+  test("E5 vectors from before the WASM pin are wiped and named as outdated vectors (#680)", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "native-minilm-l6-v2", FORMAT_VERSION, 5, 0);
+    seedStore(mem, "multilingual-e5-base", FORMAT_VERSION, 9, 0);
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, outdatedVectorKeys, probedCounts } =
+      await probeAndWipeStaleStores(registry, mem.adapter, BASE);
+    expect(vectorRevisionFor("multilingual-e5-base")).toBe(1);
+    // MiniLM never changed backend: its revision stays 0 and it is kept.
+    expect(vectorRevisionFor("native-minilm-l6-v2")).toBe(0);
+    expect(staleKeys).toEqual(["multilingual-e5-base"]);
+    expect(outdatedVectorKeys).toEqual(["multilingual-e5-base"]);
+    expect(probedCounts).toEqual({ "native-minilm-l6-v2": 5 });
+    expect(registry.isReady("multilingual-e5-base")).toBe(false);
+    expect(
+      await mem.adapter.exists(`${BASE}/multilingual-e5-base/embeddings.bin`),
+    ).toBe(false);
+  });
+
+  test("an E5 store at the current revision is kept", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "multilingual-e5-base", FORMAT_VERSION, 9, 1);
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, outdatedVectorKeys, probedCounts } =
+      await probeAndWipeStaleStores(registry, mem.adapter, BASE);
+    expect(staleKeys).toEqual([]);
+    expect(outdatedVectorKeys).toEqual([]);
+    expect(probedCounts).toEqual({ "multilingual-e5-base": 9 });
+  });
+
+  test("a store stale for its layout alone is not an outdated-vector store", async () => {
+    const mem = memAdapter();
+    seedStore(mem, "native-minilm-l6-v2", FORMAT_VERSION - 1, 10);
+    const registry = createEmbeddingStoreRegistry(mem.adapter, BASE);
+    const { staleKeys, outdatedVectorKeys } = await probeAndWipeStaleStores(
+      registry,
+      mem.adapter,
+      BASE,
+    );
+    expect(staleKeys).toEqual(["native-minilm-l6-v2"]);
+    expect(outdatedVectorKeys).toEqual([]);
+  });
+
   test("a Gemma store at the current revision is kept", async () => {
     const mem = memAdapter();
     seedStore(mem, "embedding-gemma-300m", FORMAT_VERSION, 9);
@@ -214,6 +260,69 @@ describe("probeAndWipeStaleStores", () => {
     );
     expect(staleKeys).toEqual([]);
     expect(probedCounts).toEqual({ "embedding-gemma-300m": 9 });
+  });
+});
+
+describe("staleStoresNotice", () => {
+  const E5_SENTENCE =
+    "The Multilingual E5 index was discarded: on some GPUs its vectors were wrong. Its rebuild runs on the CPU and can take hours on a large vault.";
+
+  test("a layout upgrade keeps the generic sentence", () => {
+    expect(
+      staleStoresNotice(
+        ["native-minilm-l6-v2", "embedding-gemma-300m"],
+        [],
+        "embedding-gemma-300m",
+      ),
+    ).toBe(
+      "MCP Tools: Semantic search index format upgraded (2 providers migrated). Rebuilding automatically.",
+    );
+  });
+
+  test("E5 discarded for its vectors gets its own sentence, and no count", () => {
+    expect(
+      staleStoresNotice(
+        ["multilingual-e5-base"],
+        ["multilingual-e5-base"],
+        "multilingual-e5-base",
+      ),
+    ).toBe(`MCP Tools: ${E5_SENTENCE}`);
+  });
+
+  test("E5 with another stale store: both sentences, E5 not counted twice", () => {
+    expect(
+      staleStoresNotice(
+        ["native-minilm-l6-v2", "multilingual-e5-base"],
+        ["multilingual-e5-base"],
+        "multilingual-e5-base",
+      ),
+    ).toBe(
+      `MCP Tools: Semantic search index format upgraded (1 provider migrated). An index is rebuilt when its provider is selected. ${E5_SENTENCE}`,
+    );
+  });
+
+  test("only the selected provider's store is promised a rebuild (#680)", () => {
+    expect(
+      staleStoresNotice(
+        ["embedding-gemma-300m", "multilingual-e5-base"],
+        ["multilingual-e5-base"],
+        "native-minilm-l6-v2",
+      ),
+    ).toBe(
+      "MCP Tools: Semantic search index format upgraded (1 provider migrated). An index is rebuilt when its provider is selected. The Multilingual E5 index was discarded: on some GPUs its vectors were wrong. It is rebuilt when Multilingual E5 is selected again, on the CPU, which can take hours on a large vault.",
+    );
+  });
+
+  test("another provider's outdated vectors do not borrow the E5 sentence", () => {
+    expect(
+      staleStoresNotice(
+        ["embedding-gemma-300m"],
+        ["embedding-gemma-300m"],
+        "embedding-gemma-300m",
+      ),
+    ).toBe(
+      "MCP Tools: Semantic search index format upgraded (1 provider migrated). Rebuilding automatically.",
+    );
   });
 });
 
@@ -1057,6 +1166,353 @@ describe("wireSemanticSearch — indexer start and vault events", () => {
       expect(swaps).toEqual([]);
       expect(state.pendingProvider).toBe(DLC_KEY);
       expect(state.provider).toBe(providerBefore);
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a discarded index whose rebuild never started is rebuilt on the next start (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    // Vectors from before the WASM pin: discarded at the first start.
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    h.holdLayout();
+    const first = (await wireSemanticSearch(h.plugin))!;
+    expect(h.mem.files.has(`${BASE}/${E5}/embeddings.meta.json`)).toBe(false);
+    // Obsidian closes before the layout is ready: the rebuild never ran.
+    await first.teardown();
+
+    h.holdLayout();
+    const second = (await wireSemanticSearch(h.plugin))!;
+    try {
+      const started: string[] = [];
+      second.startRebuildFor = (key: string) => {
+        started.push(key);
+      };
+      // Queued already: a search says "building", not "click Rebuild".
+      expect(second.isRebuildingFor?.(E5)).toBe(true);
+      h.ready();
+      await turn();
+      expect(started).toEqual([E5]);
+    } finally {
+      await second.teardown();
+    }
+  });
+
+  test("a stale index whose rebuild intent could not be recorded is kept, and discarded at a later start (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const meta = `${BASE}/${E5}/embeddings.meta.json`;
+    const write = h.mem.adapter.write;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5)) {
+        throw new Error("transient I/O writing rebuild.pending");
+      }
+      await write(path, data);
+    };
+    h.holdLayout();
+    const first = (await wireSemanticSearch(h.plugin))!;
+    // Nothing on disk records the owed rebuild: the old store stays, so
+    // the next start still sees it as stale instead of as never built.
+    expect(h.mem.files.has(meta)).toBe(true);
+    expect(first.registry!.isReady(E5)).toBe(false);
+    await first.teardown();
+
+    h.mem.adapter.write = write;
+    h.holdLayout();
+    const second = (await wireSemanticSearch(h.plugin))!;
+    try {
+      expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(true);
+      expect(h.mem.files.has(meta)).toBe(false);
+      expect(second.isRebuildingFor?.(E5)).toBe(true);
+    } finally {
+      await second.teardown();
+    }
+  });
+
+  test("a rebuild whose intent cannot be recorded does not touch the old index (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    addNotes("A");
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const meta = `${BASE}/${E5}/embeddings.meta.json`;
+    const seeded = h.mem.files.get(meta);
+    const write = h.mem.adapter.write;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5)) {
+        throw new Error("transient I/O writing rebuild.pending");
+      }
+      await write(path, data);
+    };
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        // The queued rebuild did not start: the old store is as it was,
+        // so the next start still finds it stale and owes the rebuild.
+        expect(h.mem.files.get(meta)).toBe(seeded);
+        expect(model.embedded).toHaveLength(0);
+        expect(state.dlcRebuildErrors?.get(E5)).toContain("rebuild");
+        expect(state.registry!.isReady(E5)).toBe(false);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
+  test("a manual rebuild of a stale index whose intent cannot be recorded leaves it intact too (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    addNotes("A");
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const meta = `${BASE}/${E5}/embeddings.meta.json`;
+    const seeded = h.mem.files.get(meta);
+    const write = h.mem.adapter.write;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5)) {
+        throw new Error("transient I/O writing rebuild.pending");
+      }
+      await write(path, data);
+    };
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        // The Rebuild button goes through the same guard as the start.
+        state.startRebuildFor!(E5);
+        await turn();
+        await until(() => !state.isRebuildingFor!(E5));
+        expect(h.mem.files.get(meta)).toBe(seeded);
+        expect(model.embedded).toHaveLength(0);
+        expect(state.dlcRebuildErrors?.get(E5)).toContain("rebuild");
+        expect(state.registry!.isReady(E5)).toBe(false);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
+  test("a manual rebuild refused for want of a record reports the refusal to its caller, a started one reports none (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    addNotes("A");
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const restoreWrites = failMarkerWrites(h);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        state.startRebuildFor!(E5);
+        // Settles on the record, not on the build.
+        expect(await state.rebuildStartRefusal!(E5)).toContain(
+          "could not record the rebuild",
+        );
+        await until(() => !state.isRebuildingFor!(E5));
+        restoreWrites();
+        state.startRebuildFor!(E5);
+        expect(await state.rebuildStartRefusal!(E5)).toBeNull();
+        await until(() => state.registry!.isReady(E5));
+        expect(state.registry!.isReady(E5)).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  /** An E5 store at vector revision 0 holding A and Private/B, as a pre-#680 build left it. */
+  async function seedOldE5WithHidden(h: ReturnType<typeof host>) {
+    const E5 = "multilingual-e5-base";
+    const old = createEmbeddingStore({
+      adapter: h.mem.adapter,
+      binPath: `${BASE}/${E5}/embeddings.bin`,
+      indexPath: `${BASE}/${E5}/embeddings.index.json`,
+      vectorDim: 768,
+      vectorRevision: 0,
+    });
+    const rec = (filePath: string): EmbeddingRecord => ({
+      chunkId: `${filePath}#0`,
+      contentHash: "old",
+      filePath,
+      offset: 0,
+      heading: null,
+      vector: new Float32Array(768),
+    });
+    await old.upsert([rec("A.md"), rec("Private/B.md")]);
+    old.setMtime("A.md", 100);
+    old.setMtime("Private/B.md", 101);
+    await old.close();
+  }
+
+  function failMarkerWrites(h: ReturnType<typeof host>) {
+    const E5 = "multilingual-e5-base";
+    const write = h.mem.adapter.write;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5)) {
+        throw new Error("transient I/O writing rebuild.pending");
+      }
+      await write(path, data);
+    };
+    return () => {
+      h.mem.adapter.write = write;
+    };
+  }
+
+  test("hiding a folder does not discard a stale index whose rebuild cannot be recorded (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const settings = {
+      semanticSearch: { provider: "multilingual-e5-base" },
+      mcpTools: { excludedFolders: ["Private"] },
+    };
+    const h = host(settings);
+    addNotes("A", "Private/B");
+    await seedOldE5WithHidden(h);
+    const meta = `${BASE}/${E5}/embeddings.meta.json`;
+    const seeded = h.mem.files.get(meta);
+    failMarkerWrites(h);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        // The purge would load the stale store, which discards its records
+        // and rewrites it empty at the new revision: with no rebuild on
+        // record, that loses the index and its rebuild. The click fails
+        // loudly instead, and the store stays as it was.
+        await expect(state.purgeExcludedFolders!()).rejects.toThrow(
+          /Multilingual E5|multilingual-e5-base/,
+        );
+        expect(h.mem.files.get(meta)).toBe(seeded);
+        expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(false);
+        expect(model.embedded).toHaveLength(0);
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("hiding a folder in a stale index records its rebuild first, so the next start rebuilds it (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const settings = {
+      semanticSearch: { provider: "multilingual-e5-base" },
+      mcpTools: { excludedFolders: ["Private"] },
+    };
+    const h = host(settings);
+    addNotes("A", "Private/B");
+    await seedOldE5WithHidden(h);
+    const restoreWrites = failMarkerWrites(h);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        h.ready();
+        await until(() => !state.isRebuildingFor!(E5));
+        // The disk recovers before the user hides the folder.
+        restoreWrites();
+        await state.purgeExcludedFolders!();
+        expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(true);
+      } finally {
+        await state.teardown();
+      }
+      // Next session: the record makes the start rebuild the index.
+      const next = host(settings);
+      for (const [k, v] of h.mem.files) next.mem.files.set(k, v);
+      for (const [k, v] of h.mem.bins) next.mem.bins.set(k, v.slice(0));
+      addNotes("A", "Private/B");
+      const revived = (await wireSemanticSearch(next.plugin))!;
+      try {
+        await until(() => revived.registry!.isReady(E5));
+        expect(revived.registry!.isReady(E5)).toBe(true);
+        const store = revived.registry!.storeFor(E5, 768);
+        expect(store.hasRecords("A.md")).toBe(true);
+        expect(store.hasRecords("Private/B.md")).toBe(false);
+      } finally {
+        await revived.teardown();
+      }
+    } finally {
+      model.restore();
+    }
+  });
+
+  test("a rebuild intent already on disk is not written again before the rebuild (#680)", async () => {
+    const E5 = "multilingual-e5-base";
+    const h = host({ semanticSearch: { provider: "multilingual-e5-base" } });
+    addNotes("A");
+    seedStore(h.mem, E5, FORMAT_VERSION, 4, 0);
+    const write = h.mem.adapter.write;
+    let markerWrites = 0;
+    h.mem.adapter.write = async (path, data) => {
+      if (path === rebuildPendingPath(BASE, E5) && ++markerWrites > 1) {
+        throw new Error("transient I/O rewriting rebuild.pending");
+      }
+      await write(path, data);
+    };
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const state = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(h.mem.files.has(rebuildPendingPath(BASE, E5))).toBe(true);
+        h.ready();
+        await until(() => state.registry!.isReady(E5));
+        expect(state.registry!.isReady(E5)).toBe(true);
+        expect(model.embedded).toHaveLength(1);
+        expect(markerWrites).toBe(1);
+        expect(state.dlcRebuildErrors?.get(E5)).toBeUndefined();
+      } finally {
+        await state.teardown();
+      }
+    } finally {
+      h.mem.adapter.write = write;
+      model.restore();
+    }
+  });
+
+  test("the rebuild intent is cleared once that rebuild has finished (#680)", async () => {
+    const h = host({ semanticSearch: { provider: "embedding-gemma" } });
+    addNotes("A");
+    seedStore(h.mem, DLC_KEY, FORMAT_VERSION - 1, 4);
+    const model = standInModel();
+    try {
+      h.holdLayout();
+      const first = (await wireSemanticSearch(h.plugin))!;
+      expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(true);
+      h.ready();
+      await until(() => first.registry!.isReady(DLC_KEY));
+      expect(first.registry!.isReady(DLC_KEY)).toBe(true);
+      expect(h.mem.files.has(rebuildPendingPath(BASE, DLC_KEY))).toBe(false);
+      await first.teardown();
+
+      // Nothing left to resume: the next start does not rebuild again.
+      h.holdLayout();
+      const second = (await wireSemanticSearch(h.plugin))!;
+      try {
+        expect(second.isRebuildingFor?.(DLC_KEY)).toBe(false);
+      } finally {
+        await second.teardown();
+      }
     } finally {
       model.restore();
     }
