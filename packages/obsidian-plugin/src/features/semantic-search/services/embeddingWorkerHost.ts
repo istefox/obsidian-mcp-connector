@@ -360,11 +360,32 @@ export async function createWorkerPipeline(
   const toError = (err: unknown): Error =>
     err instanceof Error ? err : new Error(String(err));
 
+  // Detach before retrying: a late reply must not settle the retried job.
+  const retire = (slot: Slot, live: Session, error: Error): void => {
+    live.onResult = null;
+    live.onCrash = null;
+    live.worker.onmessage = null;
+    live.worker.onerror = null;
+    live.worker.onmessageerror = null;
+    live.worker.terminate();
+    crashed(slot, error);
+  };
+
   const bind = (slot: Slot, s: Session): void => {
     s.onResult = (message) => {
       if (message.type !== "result" && message.type !== "run-error") return;
       const job = slot.running;
       if (!job || job.id !== message.id) return;
+      // Only trade a copy of the model for memory when another loaded
+      // worker can take the job. A starting spare may itself fail to load.
+      if (
+        message.type === "run-error" &&
+        message.allocationFailed &&
+        slots.some((other) => other !== slot && other.session)
+      ) {
+        retire(slot, s, new Error(message.message));
+        return;
+      }
       stopCallTimer(slot);
       slot.running = null;
       if (message.type === "result") {
@@ -488,13 +509,11 @@ export async function createWorkerPipeline(
         // Nothing can be asked of a worker that is stuck in a call: it is
         // terminated, and handled as any other dead worker.
         slot.callTimer = null;
-        live.onResult = null;
-        live.onCrash = null;
-        live.worker.onmessage = null;
-        live.worker.onerror = null;
-        live.worker.onmessageerror = null;
-        live.worker.terminate();
-        crashed(slot, new Error("embedding worker crashed: no answer in time"));
+        retire(
+          slot,
+          live,
+          new Error("embedding worker crashed: no answer in time"),
+        );
       }, callTimeoutMs);
       live.worker.postMessage({
         type: "run",
