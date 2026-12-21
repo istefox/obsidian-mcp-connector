@@ -49,5 +49,5 @@ export type WorkerMessage =
   | { type: "loaded" }
   | { type: "load-error"; message: string }
   | { type: "result"; id: number; data: Float32Array; dims?: number[] }
-  | { type: "run-error"; id: number; message: string }
+  | { type: "run-error"; id: number; message: string; allocationFailed?: true }
   | { type: "disposed" };

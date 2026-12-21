@@ -64,6 +64,14 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+// ORT, Emscripten and the JS engine surface allocation failures differently.
+// A WASM bounds trap or an invalid tensor shape is not memory pressure.
+function allocationFailed(message: string): boolean {
+  return /\b(?:out of memory|failed to allocate memory|cannot enlarge memory arrays|std::bad_alloc|array buffer allocation failed|memory allocation failed|WebAssembly\.Memory\.grow\(\): unable to grow instance memory)\b/i.test(
+    message,
+  );
+}
+
 export function startEmbeddingWorker(lib: WorkerLib, scope: WorkerScope): void {
   let pipe: PipelineFn | null = null;
   let sentencePipe: PipelineFn | null = null;
@@ -118,10 +126,12 @@ export function startEmbeddingWorker(lib: WorkerLib, scope: WorkerScope): void {
           [data.buffer],
         );
       } catch (err) {
+        const detail = messageOf(err);
         scope.postMessage({
           type: "run-error",
           id: message.id,
-          message: messageOf(err),
+          message: detail,
+          ...(allocationFailed(detail) ? { allocationFailed: true } : {}),
         });
       }
       return;
