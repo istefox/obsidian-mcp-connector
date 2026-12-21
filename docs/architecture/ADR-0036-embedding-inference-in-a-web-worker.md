@@ -180,6 +180,10 @@ The pooled run in the measurements peaked at about 3.2 GB for four workers, abou
   life of that pipeline. The call it was running goes back to the head of its queue once; a second
   loss fails it. A machine that cannot hold four copies of the model so finishes its rebuild with
   the copies it can hold.
+- A reported allocation failure during inference follows the same bounded retry policy when
+  another loaded worker remains. The failing worker is terminated before its call is requeued.
+  With only one loaded worker, the error rejects that call as before. Other inference errors,
+  including WASM bounds traps, do not reduce the pool.
 
 Without `SharedArrayBuffer` (the renderer is not cross-origin isolated) each worker computes on one
 thread, so the workers do not compete for the same cores.

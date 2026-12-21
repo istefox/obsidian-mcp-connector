@@ -608,6 +608,119 @@ describe("createWorkerPipeline", () => {
       await pipe.dispose!();
     });
 
+    test("a WASM allocation failure retires the spare and requeues its batch behind queries", async () => {
+      let unblock!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        unblock = resolve;
+      });
+      let attempts = 0;
+      const lib = fakeLib(async (input) => {
+        if (input === "first") await gate;
+        if (input === "retry" && ++attempts === 1) {
+          throw new Error(
+            "onnxruntime: Failed to allocate memory for requested buffer of size 4096",
+          );
+        }
+        return { data: new Float32Array([attempts]) };
+      });
+      const { pipe, workers } = await pool(lib, 2);
+      const calls = Promise.allSettled([
+        pipe("first"),
+        pipe("retry"),
+        pipe("last"),
+      ]);
+      await tick();
+      const query = pipe("query", { priority: "query" });
+      unblock();
+      const results = await calls;
+      await query;
+      try {
+        expect(results.map((r) => r.status)).toEqual([
+          "fulfilled",
+          "fulfilled",
+          "fulfilled",
+        ]);
+        expect(lib.calls.map((c) => c.input)).toEqual([
+          "first",
+          "retry",
+          "query",
+          "retry",
+          "last",
+        ]);
+        expect(pipe.concurrency?.()).toBe(1);
+        expect(workers).toHaveLength(2);
+        expect(workers[1]!.terminated).toBe(true);
+        expect(workers[1]!.onmessage).toBeNull();
+      } finally {
+        await pipe.dispose!();
+      }
+    });
+
+    test("a second allocation failure rejects only the offending batch", async () => {
+      const release: (() => void)[] = [];
+      const lib = fakeLib(async (input) => {
+        if (input === "bad") throw new Error("std::bad_alloc");
+        if (input !== "after")
+          await new Promise<void>((done) => release.push(done));
+        return { data: new Float32Array([1]) };
+      });
+      const { pipe, workers } = await pool(lib, 3);
+      try {
+        const calls = Promise.allSettled([
+          pipe("a"),
+          pipe("b"),
+          pipe("bad"),
+          pipe("after"),
+        ]);
+        await tick();
+        release[0]!();
+        await tick();
+        release[1]!();
+        const results = await calls;
+        expect(results.map((r) => r.status)).toEqual([
+          "fulfilled",
+          "fulfilled",
+          "rejected",
+          "fulfilled",
+        ]);
+        expect(lib.calls.map((c) => c.input)).toEqual([
+          "a",
+          "b",
+          "bad",
+          "bad",
+          "after",
+        ]);
+        expect(workers.filter((w) => w.terminated)).toHaveLength(2);
+        expect(pipe.concurrency?.()).toBe(1);
+      } finally {
+        await pipe.dispose!();
+      }
+    });
+
+    test("a WASM bounds trap does not retire a spare", async () => {
+      let release!: () => void;
+      const lib = fakeLib(async (input) => {
+        if (input === "a")
+          await new Promise<void>((done) => {
+            release = done;
+          });
+        if (input === "b") throw new Error("memory access out of bounds");
+        return { data: new Float32Array([1]) };
+      });
+      const { pipe, workers } = await pool(lib, 2);
+      const first = pipe("a");
+      try {
+        await expect(pipe("b")).rejects.toThrow("memory access out of bounds");
+        await pipe("c");
+        expect(workers[1]!.terminated).toBe(false);
+        expect(pipe.concurrency?.()).toBe(2);
+      } finally {
+        release();
+        await first;
+        await pipe.dispose!();
+      }
+    });
+
     test("a spare that dies lowers the pool, and its call runs on the others", async () => {
       const { lib, order, release } = gated();
       const { pipe, workers } = await pool(lib, 2);
