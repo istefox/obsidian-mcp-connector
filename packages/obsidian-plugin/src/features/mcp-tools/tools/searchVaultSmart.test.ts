@@ -1364,6 +1364,65 @@ describe("search_vault_smart — DLC index not ready (reported on #678)", () => 
     ]);
   });
 
+  test("results from the native index during a build are flagged, with the build progress (#695)", async () => {
+    const { state } = gemmaState({
+      building: true,
+      switching: true,
+      results: [hit],
+    });
+    const { parsed } = await run(state);
+    expect(parsed.results).toHaveLength(1);
+    expect(parsed.fallback.status).toBe("index_building");
+    expect(parsed.fallback.message).toMatch(/out of date or incomplete/);
+    expect(parsed.fallback.filesIndexed).toBe(1);
+    expect(parsed.fallback.filesTotal).toBe(2);
+    expect(parsed.fallback.percent).toBe(50);
+    expect(typeof parsed.fallback.retryAfterSeconds).toBe("number");
+  });
+
+  test("native fallback after a failed build is flagged with the reason (#695)", async () => {
+    const { state } = gemmaState({
+      buildError: "network down",
+      switching: true,
+      results: [hit],
+    });
+    const { parsed } = await run(state);
+    expect(parsed.results).toHaveLength(1);
+    expect(parsed.fallback.status).toBe("index_build_failed");
+    expect(parsed.fallback.message).toContain("network down");
+    expect(parsed.fallback.percent).toBeUndefined();
+  });
+
+  test("native fallback with no build running is flagged as not built (#695)", async () => {
+    const { state } = gemmaState({ switching: true, results: [hit] });
+    const { parsed } = await run(state);
+    expect(parsed.fallback.status).toBe("index_not_built");
+  });
+
+  test("auto without Smart Connections falls back to the native index, so it is flagged (#695)", async () => {
+    const { state } = gemmaState({
+      building: true,
+      switching: true,
+      results: [hit],
+    });
+    const { parsed } = await run({ ...state, providerSetting: "auto" });
+    expect(parsed.fallback.status).toBe("index_building");
+  });
+
+  test("a Smart Connections fallback keeps its own index current and is not flagged", async () => {
+    const { state } = gemmaState({
+      building: true,
+      switching: true,
+      results: [hit],
+    });
+    const { parsed } = await run({
+      ...state,
+      providerSetting: "smart-connections",
+    });
+    expect(parsed.results).toHaveLength(1);
+    expect(parsed.fallback).toBeUndefined();
+  });
+
   test("Gemma unready since startup, then a settings save: still a status, the partial index is not served", async () => {
     const { spy, state } = gemmaState({
       building: true,
@@ -1415,6 +1474,7 @@ describe("search_vault_smart — DLC index not ready (reported on #678)", () => 
     const { result, parsed } = await run(state);
     expect(result.isError).toBeFalsy();
     expect(parsed.results).toHaveLength(1);
+    expect(parsed.fallback).toBeUndefined();
     expect(spy.calls()).toHaveLength(1);
   });
 
