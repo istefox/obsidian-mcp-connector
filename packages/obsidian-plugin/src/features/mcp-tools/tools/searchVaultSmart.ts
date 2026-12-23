@@ -236,6 +236,46 @@ async function dlcNotReadyError(
   );
 }
 
+/**
+ * Flag attached to results served by the native index while the selected
+ * DLC index cannot answer. The native indexer is not started under a DLC
+ * provider, so its index is not known to be complete or current (#695).
+ */
+function nativeFallbackNote(
+  ctx: SearchVaultSmartContext,
+  state: SemanticState,
+  status: DlcIndexStatus,
+): Record<string, unknown> {
+  const stale =
+    "These results come from the previous native index, which may be out of date or incomplete.";
+  if (status.kind === "failed") {
+    return {
+      status: "index_build_failed",
+      message: `${stale} The "${status.key}" index build failed: ${status.message}.`,
+    };
+  }
+  if (status.kind === "not_built") {
+    return {
+      status: "index_not_built",
+      message: `${stale} The "${status.key}" index has not been built.`,
+    };
+  }
+  const progress = computeIndexProgress(
+    ctx.app,
+    state.registry?.storeFor(status.key, status.dims),
+  );
+  return {
+    status: "index_building",
+    message: `${stale} The "${status.key}" index is still being built.`,
+    ...progress,
+    retryAfterSeconds: estimateRetryAfterSeconds(
+      state.pendingProviderStartedAt,
+      progress.percent,
+      Date.now(),
+    ),
+  };
+}
+
 const DEFAULT_LIMIT = 10;
 /** `groupByFile` asks the provider for this many chunks per requested note. */
 const GROUP_POOL_FACTOR = 4;
@@ -305,6 +345,7 @@ function shapeWireResults(
  *
  * Output (alpha.3 onward, breaking vs alpha.2):
  *   { results: [{ filePath, heading, excerpt, score }, ...] }
+ *   plus `fallback` when the native index answers for an unready DLC one
  *
  * Until production wiring lands (T15), the default state.provider is
  * a NoopProvider; in that case `provider.isReady() === false` and the
@@ -388,7 +429,7 @@ export async function searchVaultSmartHandler(
 
   // The selected DLC index is not ready. Two cases:
   // - A switch into it (`pendingProvider` names it): the previous
-  //   provider is kept on purpose and serves its own, complete index
+  //   provider is kept on purpose and serves its own index
   //   meanwhile (`applySettings`). Its isReady() cannot say whether that
   //   index holds anything (the native one is always true), so it is
   //   asked below and only an empty answer turns into a status.
@@ -497,7 +538,19 @@ export async function searchVaultSmartHandler(
     ctx.arguments.excerptLength,
     ctx.arguments.compact,
   );
-  const result = successText(JSON.stringify({ results: wireResults }));
+  // Only a native fallback is flagged: its indexer starts on the first
+  // query under a native setting, never under a DLC one.
+  const servingNativeIndex =
+    state.providerSetting === "native" ||
+    (state.providerSetting === "auto" &&
+      !isSmartConnectionsAvailable(ctx.plugin));
+  const fallback =
+    servingPreviousIndex && dlcStatus && servingNativeIndex
+      ? nativeFallbackNote(ctx, state, dlcStatus)
+      : undefined;
+  const result = successText(
+    JSON.stringify({ results: wireResults, fallback }),
+  );
   // Same rule as `search_vault_simple` (R-09, ADR-0023 D9): only a
   // declared NON-support withholds the payload. `undefined` means "no
   // signal" — the legacy era, and every caller predating this field — and
