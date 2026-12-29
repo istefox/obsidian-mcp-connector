@@ -1,5 +1,8 @@
 # MCP Connector for Obsidian
 
+> [!IMPORTANT]
+> **Holiday notice: during the holidays every open issue will be reviewed, and a new release will follow.** Reports and questions are welcome in the meantime, but replies and fixes may take longer than usual until that release ships.
+
 > [!NOTE]
 > **Blank window on Obsidian 1.14 (Electron 43): fixed in 3.1.1.** If Obsidian's window went white while this plugin loaded, update to 3.1.1 or later. Both causes were in the plugin. Read with Electron's own symbol files, the crash reports hold two signatures. The first is V8 stopping inside a read of Node's `AsyncLocalStorage`: Node 24 (Electron 40 and later) keeps its frames in a V8 slot that Chromium also writes to, and 3.1.0 no longer uses it inside Obsidian. The second is V8 running out of JavaScript heap: every reload of the plugin kept the previous instance in memory, about 40 MB each, through a `$ark` global that the plugin's schema library registers and never removes, and 3.1.1 removes it at unload. On one Mac, toggling the plugin off and on: 3.0.3 crashed on the first reload and 3.1.0-alpha.2 once in 200 (Obsidian 1.14.5, Electron 43.8.3), 3.1.1 never in 420 (Obsidian 1.15.0, Electron 43.8.3). The reporter of [#597](https://github.com/istefox/obsidian-mcp-connector/issues/597) confirmed it on Obsidian 1.14.4 with 3.1.1 and closed the issue. [#609](https://github.com/istefox/obsidian-mcp-connector/issues/609) stays open until its reporter confirms. Details in [ADR-0032](docs/architecture/ADR-0032-release-the-instance-at-unload.md) and on [the Obsidian forum](https://forum.obsidian.md/t/renderer-sigsegv-on-macos-and-windows-with-electron-43-obsidian-1-14-4-when-a-large-community-plugin-loads-none-on-electron-39-8-3/119487).
 
